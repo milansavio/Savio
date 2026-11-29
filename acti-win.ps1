@@ -78,7 +78,7 @@ $ErrorActionPreference = 'Stop'
 try {
     $Host.UI.RawUI.BackgroundColor = 'White'
     $Host.UI.RawUI.ForegroundColor = 'Black'
-    $Host.UI.RawUI.WindowTitle = 'ActWin'
+    $Host.UI.RawUI.WindowTitle = 'ActWin Tools by Savio'
     Clear-Host
 } catch { }
 $TaskName = 'ActWin-Phase2'
@@ -109,30 +109,43 @@ Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
 Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
 Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction SilentlyContinue
 
-function Show-Info($Text, $Title = 'ActWin') {
+function Show-Info($Text, $Title = 'ActWin Tools by Savio') {
     try {
+        try { [System.Windows.Forms.Application]::EnableVisualStyles() } catch { }
         $form = New-Object System.Windows.Forms.Form
         $form.Text = $Title
-        $form.Size = New-Object System.Drawing.Size(640, 400)
+        $form.ClientSize = New-Object System.Drawing.Size(620, 365)
+        $form.FormBorderStyle = 'FixedDialog'
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
         $form.StartPosition = 'CenterScreen'
         $form.TopMost = $true
         $box = New-Object System.Windows.Forms.TextBox
         $box.Multiline = $true
         $box.ScrollBars = 'Vertical'
         $box.ReadOnly = $true
+        $box.BackColor = [System.Drawing.SystemColors]::Window
+        $box.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
         $box.Text = $Text
         $box.Location = New-Object System.Drawing.Point(10, 10)
-        $box.Size = New-Object System.Drawing.Size(600, 300)
+        $box.Size = New-Object System.Drawing.Size(600, 302)
+        $box.TabIndex = 1
         $okBtn = New-Object System.Windows.Forms.Button
         $okBtn.Text = 'OK'
-        $okBtn.Location = New-Object System.Drawing.Point(525, 325)
+        $okBtn.Location = New-Object System.Drawing.Point(535, 323)
         $okBtn.Size = New-Object System.Drawing.Size(75, 30)
         $okBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $okBtn.TabIndex = 0
         $form.Controls.AddRange(@($box, $okBtn))
         $form.AcceptButton = $okBtn
-        $form.BringToFront()
-        $form.Activate()
-        [void]$form.ShowDialog()
+        $form.Add_Shown(({
+            $form.TopMost = $true
+            $form.Activate()
+            $form.BringToFront()
+            $box.SelectionLength = 0
+            $okBtn.Focus() | Out-Null
+        }).GetNewClosure())
+        try { [void]$form.ShowDialog() } finally { $form.Dispose() }
     } catch { Write-Host $Text }
 }
 function Test-IsAdmin {
@@ -142,37 +155,52 @@ function Test-IsAdmin {
 }
 function Get-ProKeyForm {
     try {
+        try { [System.Windows.Forms.Application]::EnableVisualStyles() } catch { }
         $form = New-Object System.Windows.Forms.Form
-        $form.Text = 'ActWin - Nhap key Pro'
-        $form.Size = New-Object System.Drawing.Size(560, 180)
+        $form.Text = 'ActWin Tools by Savio - Nhap key Pro'
+        $form.ClientSize = New-Object System.Drawing.Size(540, 140)
+        $form.FormBorderStyle = 'FixedDialog'
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
         $form.StartPosition = 'CenterScreen'
         $form.TopMost = $true
         $label = New-Object System.Windows.Forms.Label
         $label.Text = 'Nhap key Windows Pro cua ban (5 nhom x 5 ky tu):'
+        $label.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
         $label.AutoSize = $false
-        $label.Location = New-Object System.Drawing.Point(10, 15)
-        $label.Size = New-Object System.Drawing.Size(520, 30)
+        $label.Location = New-Object System.Drawing.Point(10, 14)
+        $label.Size = New-Object System.Drawing.Size(520, 24)
         $box = New-Object System.Windows.Forms.TextBox
-        $box.Location = New-Object System.Drawing.Point(10, 50)
-        $box.Size = New-Object System.Drawing.Size(520, 25)
+        $box.Font = New-Object System.Drawing.Font('Consolas', 10)
+        $box.Location = New-Object System.Drawing.Point(10, 44)
+        $box.Size = New-Object System.Drawing.Size(520, 26)
+        $box.TabIndex = 0
         $okBtn = New-Object System.Windows.Forms.Button
         $okBtn.Text = 'OK'
-        $okBtn.Location = New-Object System.Drawing.Point(370, 95)
-        $okBtn.Size = New-Object System.Drawing.Size(75, 30)
+        $okBtn.Location = New-Object System.Drawing.Point(370, 92)
+        $okBtn.Size = New-Object System.Drawing.Size(75, 32)
         $okBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $okBtn.TabIndex = 1
         $cancelBtn = New-Object System.Windows.Forms.Button
         $cancelBtn.Text = 'Cancel'
-        $cancelBtn.Location = New-Object System.Drawing.Point(455, 95)
-        $cancelBtn.Size = New-Object System.Drawing.Size(75, 30)
+        $cancelBtn.Location = New-Object System.Drawing.Point(455, 92)
+        $cancelBtn.Size = New-Object System.Drawing.Size(75, 32)
         $cancelBtn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        $cancelBtn.TabIndex = 2
         $form.Controls.AddRange(@($label, $box, $okBtn, $cancelBtn))
         $form.AcceptButton = $okBtn
         $form.CancelButton = $cancelBtn
-        $form.BringToFront()
-        $form.Activate()
-        if ($form.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $box.Text } else { return $null }
+        $form.Add_Shown(({
+            $form.TopMost = $true
+            $form.Activate()
+            $form.BringToFront()
+            $box.Focus() | Out-Null
+        }).GetNewClosure())
+        try {
+            if ($form.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $box.Text } else { return $null }
+        } finally { $form.Dispose() }
     } catch {
-        try { return [Microsoft.VisualBasic.Interaction]::InputBox('Nhap key Windows Pro cua ban (5 nhom x 5 ky tu):', 'ActWin - Nhap key Pro', '') } catch { return $null }
+        try { return [Microsoft.VisualBasic.Interaction]::InputBox('Nhap key Windows Pro cua ban (5 nhom x 5 ky tu):', 'ActWin Tools by Savio - Nhap key Pro', '') } catch { return $null }
     }
 }
 function Get-ProKey {
@@ -184,12 +212,12 @@ function Get-ProKey {
         if ([string]::IsNullOrWhiteSpace($input)) { return $null }
         $key = $input.Trim().ToUpper() -replace '\s+', ''
         if ($key -match '^[A-Z0-9]{5}(-[A-Z0-9]{5}){4}$') { return $key }
-        Show-Info 'Key chua dung dinh dang 5 nhom x 5 ky tu. Vi du: XXXXX-XXXXX-XXXXX-XXXXX-XXXXX' 'ActWin - Key chua hop le'
+        Show-Info 'Key chua dung dinh dang 5 nhom x 5 ky tu. Vi du: XXXXX-XXXXX-XXXXX-XXXXX-XXXXX' 'ActWin Tools by Savio - Key chua hop le'
     }
 }
 function Get-MenuChoice {
     Write-Host ''
-    Write-Host 'ActWin - Chon 1 trong 2:'
+    Write-Host 'ActWin Tools by Savio - Chọn 1 trong 2:'
     Write-Host '  1. Kích hoạt Windows Pro bằng Key có sẵn - Tự động nâng cấp Home lên Pro'
     Write-Host '  2. Chỉ nâng cấp Windows Pro không kích hoạt'
     Write-Host ''
@@ -264,28 +292,33 @@ function Start-ActivatingNotice($NoticeText = 'Dang kich hoat, vui long doi...')
     try {
         $safeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$NoticeText))
         $noticeLines = @(
+            'try { [System.Windows.Forms.Application]::EnableVisualStyles() } catch { }',
             ('$parentPid = ' + $PID),
             ('$msgText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("' + $safeB64 + '"))'),
             '$form = New-Object System.Windows.Forms.Form',
-            '$form.Text = "ActWin"',
-            '$form.Size = New-Object System.Drawing.Size(420, 150)',
+            '$form.Text = "ActWin Tools by Savio"',
+            '$form.ClientSize = New-Object System.Drawing.Size(440, 120)',
+            '$form.FormBorderStyle = "FixedDialog"',
+            '$form.MaximizeBox = $false',
+            '$form.MinimizeBox = $false',
+            '$form.ControlBox = $false',
             '$form.StartPosition = "CenterScreen"',
             '$form.TopMost = $true',
             '$label = New-Object System.Windows.Forms.Label',
             '$label.Text = $msgText',
             '$label.AutoSize = $false',
-            '$label.Location = New-Object System.Drawing.Point(20, 40)',
-            '$label.Size = New-Object System.Drawing.Size(360, 60)',
-            '$label.Font = New-Object System.Drawing.Font("Segoe UI", 12)',
+            '$label.Location = New-Object System.Drawing.Point(20, 15)',
+            '$label.Size = New-Object System.Drawing.Size(400, 90)',
+            '$label.TextAlign = "MiddleCenter"',
+            '$label.Font = New-Object System.Drawing.Font("Segoe UI", 11)',
             '$form.Controls.Add($label)',
             '$ticks = 0',
             '$timer = New-Object System.Windows.Forms.Timer',
             '$timer.Interval = 500',
             '$timer.Add_Tick({ $ticks++; if ($ticks -ge 360 -or -not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { $timer.Stop(); $form.Close() } })',
             '$timer.Start()',
-            '$form.BringToFront()',
-            '$form.Activate()',
-            '[void]$form.ShowDialog()'
+            '$form.Add_Shown({ $this.TopMost = $true; $this.Activate(); $this.BringToFront() })',
+            'try { [void]$form.ShowDialog() } finally { $form.Dispose() }'
         )
         $noticeCode = "Add-Type -AssemblyName System.Windows.Forms`nAdd-Type -AssemblyName System.Drawing`n" + ($noticeLines -join "`n")
         $noticeBytes = [System.Text.Encoding]::Unicode.GetBytes($noticeCode)
@@ -387,7 +420,7 @@ function Stop-ActivatingNotice($Proc) {
 function Invoke-ActivateAndCheck($Key, $Last5) {
     Write-Host 'Dang kich hoat online...'
     Write-ActLog "Bat dau kich hoat online (last5=$Last5)"
-    try { $Host.UI.RawUI.WindowTitle = 'ActWin - Dang kich hoat, vui long doi...' } catch { }
+    try { $Host.UI.RawUI.WindowTitle = 'ActWin Tools by Savio - Dang kich hoat, vui long doi...' } catch { }
     $noticeProc = Start-ActivatingNotice 'Dang kich hoat online, vui long doi...'
     try {
         $out1 = Invoke-Slmgr @('/ipk', $Key)
@@ -419,18 +452,23 @@ function Invoke-ActivateAndCheck($Key, $Last5) {
         return @{ Ok = $false; Output = ($out1 + "`n" + $out2) }
     } finally {
         Stop-ActivatingNotice $noticeProc
-        try { $Host.UI.RawUI.WindowTitle = 'ActWin' } catch { }
+        try { $Host.UI.RawUI.WindowTitle = 'ActWin Tools by Savio' } catch { }
     }
 }
 function Show-TextForm($Title, $Prompt, $InitialText, $ReadOnly) {
     try {
+        try { [System.Windows.Forms.Application]::EnableVisualStyles() } catch { }
         $form = New-Object System.Windows.Forms.Form
         $form.Text = $Title
-        $form.Size = New-Object System.Drawing.Size(640, 430)
+        $form.ClientSize = New-Object System.Drawing.Size(620, 395)
+        $form.FormBorderStyle = 'FixedDialog'
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
         $form.StartPosition = 'CenterScreen'
         $form.TopMost = $true
         $label = New-Object System.Windows.Forms.Label
         $label.Text = $Prompt
+        $label.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
         $label.AutoSize = $false
         $label.Location = New-Object System.Drawing.Point(10, 10)
         $label.Size = New-Object System.Drawing.Size(600, 40)
@@ -438,25 +476,37 @@ function Show-TextForm($Title, $Prompt, $InitialText, $ReadOnly) {
         $box.Multiline = $true
         $box.ScrollBars = 'Vertical'
         $box.ReadOnly = $ReadOnly
+        $box.BackColor = [System.Drawing.SystemColors]::Window
+        $box.Font = New-Object System.Drawing.Font('Consolas', 9.5)
         $box.Text = $InitialText
         $box.Location = New-Object System.Drawing.Point(10, 55)
         $box.Size = New-Object System.Drawing.Size(600, 285)
+        $box.TabIndex = 0
         $okBtn = New-Object System.Windows.Forms.Button
         $okBtn.Text = 'OK'
-        $okBtn.Location = New-Object System.Drawing.Point(450, 355)
+        $okBtn.Location = New-Object System.Drawing.Point(450, 353)
         $okBtn.Size = New-Object System.Drawing.Size(75, 30)
         $okBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $okBtn.TabIndex = 1
         $cancelBtn = New-Object System.Windows.Forms.Button
         $cancelBtn.Text = 'Huy'
-        $cancelBtn.Location = New-Object System.Drawing.Point(535, 355)
+        $cancelBtn.Location = New-Object System.Drawing.Point(535, 353)
         $cancelBtn.Size = New-Object System.Drawing.Size(75, 30)
         $cancelBtn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        $cancelBtn.TabIndex = 2
         $form.Controls.AddRange(@($label, $box, $okBtn, $cancelBtn))
         $form.AcceptButton = $okBtn
         $form.CancelButton = $cancelBtn
-        $form.BringToFront()
-        $form.Activate()
-        if ($form.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $box.Text } else { return $null }
+        $form.Add_Shown(({
+            $form.TopMost = $true
+            $form.Activate()
+            $form.BringToFront()
+            $box.Focus() | Out-Null
+            if ($ReadOnly) { $box.SelectionLength = 0 }
+        }).GetNewClosure())
+        try {
+            if ($form.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $box.Text } else { return $null }
+        } finally { $form.Dispose() }
     } catch {
         try { return [Microsoft.VisualBasic.Interaction]::InputBox($Prompt, $Title, $InitialText) } catch { return $null }
     }
@@ -926,6 +976,7 @@ function Invoke-ConvertToDigitalLicense($ProductKey) {
     if ([string]::IsNullOrWhiteSpace($ProductKey)) { return @{ Ok = $false; Detail = 'EmptyKey' } }
     Write-Host 'Dang chuyen sang ban quyen Digital License...'
     Write-ActLog 'Bat dau chuyen sang ban quyen Digital License.'
+    try { $Host.UI.RawUI.WindowTitle = 'ActWin Tools by Savio - Dang kich hoat, vui long doi...' } catch { }
     $dNotice = Start-ActivatingNotice 'Dang chuyen sang ban quyen Digital License, vui long doi...'
     try {
         try { Start-Service ClipSVC -ErrorAction SilentlyContinue } catch { }
@@ -980,6 +1031,7 @@ function Invoke-ConvertToDigitalLicense($ProductKey) {
         return @{ Ok = $false; Detail = "$winRtRes" }
     } finally {
         Stop-ActivatingNotice $dNotice
+        try { $Host.UI.RawUI.WindowTitle = 'ActWin Tools by Savio' } catch { }
     }
 }
 function Invoke-PhoneActivation($Last5, $ErrorOutput, $FullKey = $null) {
@@ -991,7 +1043,7 @@ function Invoke-PhoneActivation($Last5, $ErrorOutput, $FullKey = $null) {
     Write-ActLog "IID len=$($iidDigits.Length) PID=$($licIds.ExtendedPid)"
     if (-not $iidDigits -or $iidDigits.Length -lt 20) {
         Write-Host "Khong lay duoc Installation ID. Xem log tai: $ActLogFile"
-        Show-Info "Khong lay duoc Installation ID tu he thong.`r`nLog chi tiet: $ActLogFile" 'ActWin - Khong lay duoc IID'
+        Show-Info "Khong lay duoc Installation ID tu he thong.`r`nLog chi tiet: $ActLogFile" 'ActWin Tools by Savio - Khong lay duoc IID'
         return @{ Activated = $false; Completed = $false }
     }
 
@@ -1055,11 +1107,11 @@ function Invoke-PhoneActivation($Last5, $ErrorOutput, $FullKey = $null) {
                 Write-ActLog "Hoan thanh Digital License ($($conv.Detail))"
                 Clear-ActWinHistory
                 Remove-ActTempLogs
-                Show-Info "Da kich hoat ($cidSource) va chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`n5 ky tu cuoi: $Last5`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin - Hoan thanh'
+                Show-Info "Da kich hoat ($cidSource) va chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`n5 ky tu cuoi: $Last5`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin Tools by Savio - Hoan thanh'
                 return @{ Activated = $true; Completed = $true }
             } else {
                 Write-Host "Chuyen sang Digital License that bai. Xem log tai: $ActLogFile"
-                Show-Info "Da kich hoat Windows Pro thanh cong (5 ky tu cuoi: $Last5), nhung buoc tu dong chuyen sang Digital License chua thanh cong.`r`nHay vao Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile" 'ActWin - Canh bao Digital License'
+                Show-Info "Da kich hoat Windows Pro thanh cong (5 ky tu cuoi: $Last5), nhung buoc tu dong chuyen sang Digital License chua thanh cong.`r`nHay vao Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile" 'ActWin Tools by Savio - Canh bao Digital License'
                 return @{ Activated = $true; Completed = $false }
             }
         } else {
@@ -1080,16 +1132,16 @@ function Invoke-PhoneActivation($Last5, $ErrorOutput, $FullKey = $null) {
         $script:IidClipboardValue = $clipStr
     } catch { }
     try { Set-Content (Join-Path $env:TEMP 'ActWin-IID.txt') $iidText -Force -Encoding UTF8 } catch { }
-    $iidResult = Show-TextForm 'ActWin - Installation ID' 'Hai server Microsoft khong tu lay duoc CID. Hay copy tung step vao aka.ms/aoh de lay CID roi bam OK:' $iidText $true
+    $iidResult = Show-TextForm 'ActWin Tools by Savio - Installation ID' 'Hai server Microsoft khong tu lay duoc CID. Hay copy tung step vao aka.ms/aoh de lay CID roi bam OK:' $iidText $true
     if ($null -eq $iidResult) { return @{ Activated = $false; Completed = $false } }
     $attempt = 0
     while ($attempt -lt 5) {
         $attempt++
-        $cidInput = Show-TextForm 'ActWin - Nhap Confirmation ID (CID)' 'Paste toan bo CID vao day:' '' $false
+        $cidInput = Show-TextForm 'ActWin Tools by Savio - Nhap Confirmation ID (CID)' 'Paste toan bo CID vao day:' '' $false
         if ($null -eq $cidInput) { return @{ Activated = $false; Completed = $false } }
         $cidDigits = ($cidInput -replace '[^0-9]', '')
         if ($cidDigits.Length -lt 40) {
-            Show-Info "CID vua nhap chi co $($cidDigits.Length) chu so (thuong la 48 chu so). Hay kiem tra lai." 'ActWin - CID chua hop le'
+            Show-Info "CID vua nhap chi co $($cidDigits.Length) chu so (thuong la 48 chu so). Hay kiem tra lai." 'ActWin Tools by Savio - CID chua hop le'
             continue
         }
         $atpOut = Invoke-Slmgr @('/atp', $cidDigits)
@@ -1113,19 +1165,19 @@ function Invoke-PhoneActivation($Last5, $ErrorOutput, $FullKey = $null) {
                 Write-ActLog "Hoan thanh Digital License (CID thu cong: $($conv.Detail))"
                 Clear-ActWinHistory
                 Remove-ActTempLogs
-                Show-Info "Da kich hoat va chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`n5 ky tu cuoi: $Last5`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin - Hoan thanh'
+                Show-Info "Da kich hoat va chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`n5 ky tu cuoi: $Last5`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin Tools by Savio - Hoan thanh'
                 return @{ Activated = $true; Completed = $true }
             } else {
                 Write-Host "Chuyen sang Digital License that bai. Xem log tai: $ActLogFile"
-                Show-Info "Da kich hoat bang CID thanh cong (5 ky tu cuoi: $Last5), nhung chua chuyen duoc sang Digital License.`r`nHay vao Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile" 'ActWin - Canh bao Digital License'
+                Show-Info "Da kich hoat bang CID thanh cong (5 ky tu cuoi: $Last5), nhung chua chuyen duoc sang Digital License.`r`nHay vao Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile" 'ActWin Tools by Savio - Canh bao Digital License'
                 return @{ Activated = $true; Completed = $false }
             }
         }
         Write-ActLog "Thu cong lan $attempt chua thanh cong: $($atpOut.Trim())"
-        Show-Info "Kich hoat bang CID chua thanh cong. Hay kiem tra lai CID va thu lai.`r`nLog chi tiet: $ActLogFile" 'ActWin - CID chua thanh cong'
+        Show-Info "Kich hoat bang CID chua thanh cong. Hay kiem tra lai CID va thu lai.`r`nLog chi tiet: $ActLogFile" 'ActWin Tools by Savio - CID chua thanh cong'
     }
     Write-Host "Kich hoat that bai. Xem log tai: $ActLogFile"
-    Show-Info "Da dung kich hoat. May van la Pro nhung chua kich hoat.`r`nLog chi tiet: $ActLogFile" 'ActWin - Chua kich hoat'
+    Show-Info "Da dung kich hoat. May van la Pro nhung chua kich hoat.`r`nLog chi tiet: $ActLogFile" 'ActWin Tools by Savio - Chua kich hoat'
     return @{ Activated = $false; Completed = $false }
 }
 function Remove-Phase2Artifacts {
@@ -1138,9 +1190,12 @@ $ErrorActionPreference = 'Stop'
 try {
     $Host.UI.RawUI.BackgroundColor = 'White'
     $Host.UI.RawUI.ForegroundColor = 'Black'
-    $Host.UI.RawUI.WindowTitle = 'ActWin'
+    $Host.UI.RawUI.WindowTitle = 'ActWin Tools by Savio'
     Clear-Host
 } catch { }
+Write-Host ''
+Write-Host 'ActWin Tools by Savio'
+Write-Host ''
 Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
 Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
 $TaskName = '__TASK__'
@@ -1161,41 +1216,59 @@ function Write-ActLog2($Message) {
 function Remove-ActTempLogs2 {
     try { if (Test-Path $ActTempDir2) { Remove-Item $ActTempDir2 -Force -Recurse -ErrorAction SilentlyContinue } } catch { }
 }
-function Show-Info2($Text, $Title = 'ActWin') {
+function Show-Info2($Text, $Title = 'ActWin Tools by Savio') {
     try {
+        try { [System.Windows.Forms.Application]::EnableVisualStyles() } catch { }
         $form = New-Object System.Windows.Forms.Form
         $form.Text = $Title
-        $form.Size = New-Object System.Drawing.Size(640, 400)
+        $form.ClientSize = New-Object System.Drawing.Size(620, 365)
+        $form.FormBorderStyle = 'FixedDialog'
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
         $form.StartPosition = 'CenterScreen'
         $form.TopMost = $true
         $box = New-Object System.Windows.Forms.TextBox
         $box.Multiline = $true
         $box.ScrollBars = 'Vertical'
         $box.ReadOnly = $true
+        $box.BackColor = [System.Drawing.SystemColors]::Window
+        $box.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
         $box.Text = $Text
         $box.Location = New-Object System.Drawing.Point(10, 10)
-        $box.Size = New-Object System.Drawing.Size(600, 300)
+        $box.Size = New-Object System.Drawing.Size(600, 302)
+        $box.TabIndex = 1
         $okBtn = New-Object System.Windows.Forms.Button
         $okBtn.Text = 'OK'
-        $okBtn.Location = New-Object System.Drawing.Point(525, 325)
+        $okBtn.Location = New-Object System.Drawing.Point(535, 323)
         $okBtn.Size = New-Object System.Drawing.Size(75, 30)
         $okBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $okBtn.TabIndex = 0
         $form.Controls.AddRange(@($box, $okBtn))
         $form.AcceptButton = $okBtn
-        $form.BringToFront()
-        $form.Activate()
-        [void]$form.ShowDialog()
+        $form.Add_Shown(({
+            $form.TopMost = $true
+            $form.Activate()
+            $form.BringToFront()
+            $box.SelectionLength = 0
+            $okBtn.Focus() | Out-Null
+        }).GetNewClosure())
+        try { [void]$form.ShowDialog() } finally { $form.Dispose() }
     } catch { Write-Host $Text }
 }
 function Show-TextForm2($Title, $Prompt, $InitialText, $ReadOnly) {
     try {
+        try { [System.Windows.Forms.Application]::EnableVisualStyles() } catch { }
         $form = New-Object System.Windows.Forms.Form
         $form.Text = $Title
-        $form.Size = New-Object System.Drawing.Size(640, 430)
+        $form.ClientSize = New-Object System.Drawing.Size(620, 395)
+        $form.FormBorderStyle = 'FixedDialog'
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
         $form.StartPosition = 'CenterScreen'
         $form.TopMost = $true
         $label = New-Object System.Windows.Forms.Label
         $label.Text = $Prompt
+        $label.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
         $label.AutoSize = $false
         $label.Location = New-Object System.Drawing.Point(10, 10)
         $label.Size = New-Object System.Drawing.Size(600, 40)
@@ -1203,25 +1276,37 @@ function Show-TextForm2($Title, $Prompt, $InitialText, $ReadOnly) {
         $box.Multiline = $true
         $box.ScrollBars = 'Vertical'
         $box.ReadOnly = $ReadOnly
+        $box.BackColor = [System.Drawing.SystemColors]::Window
+        $box.Font = New-Object System.Drawing.Font('Consolas', 9.5)
         $box.Text = $InitialText
         $box.Location = New-Object System.Drawing.Point(10, 55)
         $box.Size = New-Object System.Drawing.Size(600, 285)
+        $box.TabIndex = 0
         $okBtn = New-Object System.Windows.Forms.Button
         $okBtn.Text = 'OK'
-        $okBtn.Location = New-Object System.Drawing.Point(450, 355)
+        $okBtn.Location = New-Object System.Drawing.Point(450, 353)
         $okBtn.Size = New-Object System.Drawing.Size(75, 30)
         $okBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $okBtn.TabIndex = 1
         $cancelBtn = New-Object System.Windows.Forms.Button
         $cancelBtn.Text = 'Huy'
-        $cancelBtn.Location = New-Object System.Drawing.Point(535, 355)
+        $cancelBtn.Location = New-Object System.Drawing.Point(535, 353)
         $cancelBtn.Size = New-Object System.Drawing.Size(75, 30)
         $cancelBtn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        $cancelBtn.TabIndex = 2
         $form.Controls.AddRange(@($label, $box, $okBtn, $cancelBtn))
         $form.AcceptButton = $okBtn
         $form.CancelButton = $cancelBtn
-        $form.BringToFront()
-        $form.Activate()
-        if ($form.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $box.Text } else { return $null }
+        $form.Add_Shown(({
+            $form.TopMost = $true
+            $form.Activate()
+            $form.BringToFront()
+            $box.Focus() | Out-Null
+            if ($ReadOnly) { $box.SelectionLength = 0 }
+        }).GetNewClosure())
+        try {
+            if ($form.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { return $box.Text } else { return $null }
+        } finally { $form.Dispose() }
     } catch {
         try { return [Microsoft.VisualBasic.Interaction]::InputBox($Prompt, $Title, $InitialText) } catch { return $null }
     }
@@ -1339,28 +1424,33 @@ function Start-Notice2($NoticeText = 'Dang kich hoat, vui long doi...') {
     try {
         $safeB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$NoticeText))
         $nLines = @(
+            'try { [System.Windows.Forms.Application]::EnableVisualStyles() } catch { }',
             ('$parentPid = ' + $PID),
             ('$msgText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("' + $safeB64 + '"))'),
             '$form = New-Object System.Windows.Forms.Form',
-            '$form.Text = "ActWin"',
-            '$form.Size = New-Object System.Drawing.Size(420, 150)',
+            '$form.Text = "ActWin Tools by Savio"',
+            '$form.ClientSize = New-Object System.Drawing.Size(440, 120)',
+            '$form.FormBorderStyle = "FixedDialog"',
+            '$form.MaximizeBox = $false',
+            '$form.MinimizeBox = $false',
+            '$form.ControlBox = $false',
             '$form.StartPosition = "CenterScreen"',
             '$form.TopMost = $true',
             '$label = New-Object System.Windows.Forms.Label',
             '$label.Text = $msgText',
             '$label.AutoSize = $false',
-            '$label.Location = New-Object System.Drawing.Point(20, 40)',
-            '$label.Size = New-Object System.Drawing.Size(360, 60)',
-            '$label.Font = New-Object System.Drawing.Font("Segoe UI", 12)',
+            '$label.Location = New-Object System.Drawing.Point(20, 15)',
+            '$label.Size = New-Object System.Drawing.Size(400, 90)',
+            '$label.TextAlign = "MiddleCenter"',
+            '$label.Font = New-Object System.Drawing.Font("Segoe UI", 11)',
             '$form.Controls.Add($label)',
             '$ticks = 0',
             '$timer = New-Object System.Windows.Forms.Timer',
             '$timer.Interval = 500',
             '$timer.Add_Tick({ $ticks++; if ($ticks -ge 360 -or -not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) { $timer.Stop(); $form.Close() } })',
             '$timer.Start()',
-            '$form.BringToFront()',
-            '$form.Activate()',
-            '[void]$form.ShowDialog()'
+            '$form.Add_Shown({ $this.TopMost = $true; $this.Activate(); $this.BringToFront() })',
+            'try { [void]$form.ShowDialog() } finally { $form.Dispose() }'
         )
         $nCode = "Add-Type -AssemblyName System.Windows.Forms`nAdd-Type -AssemblyName System.Drawing`n" + ($nLines -join "`n")
         $nBytes = [System.Text.Encoding]::Unicode.GetBytes($nCode)
@@ -1608,6 +1698,7 @@ function Invoke-ConvertToDigitalLicense2($ProductKey) {
     if ([string]::IsNullOrWhiteSpace($ProductKey)) { return @{ Ok = $false; Detail = 'EmptyKey' } }
     Write-Host 'Dang chuyen sang ban quyen Digital License...'
     Write-ActLog2 'Phase 2: Bat dau chuyen sang ban quyen Digital License.'
+    try { $Host.UI.RawUI.WindowTitle = 'ActWin Tools by Savio - Dang kich hoat, vui long doi...' } catch { }
     $dNotice2 = Start-Notice2 'Dang chuyen sang ban quyen Digital License, vui long doi...'
     try {
         try { Start-Service ClipSVC -ErrorAction SilentlyContinue } catch { }
@@ -1663,6 +1754,7 @@ function Invoke-ConvertToDigitalLicense2($ProductKey) {
         return @{ Ok = $false; Detail = "$winRtRes" }
     } finally {
         Stop-Notice2 $dNotice2
+        try { $Host.UI.RawUI.WindowTitle = 'ActWin Tools by Savio' } catch { }
     }
 }
 try {
@@ -1681,7 +1773,7 @@ try {
     $last5 = $key.Substring($key.Length - 5)
     Write-Host 'Dang kich hoat online...'
     Write-ActLog2 "Phase 2: Bat dau kich hoat online (last5=$last5)"
-    try { $Host.UI.RawUI.WindowTitle = 'ActWin - Dang kich hoat, vui long doi...' } catch { }
+    try { $Host.UI.RawUI.WindowTitle = 'ActWin Tools by Savio - Dang kich hoat, vui long doi...' } catch { }
     $noticeProc2 = Start-Notice2 'Dang kich hoat online, vui long doi...'
     $o1 = ''
     $o2 = ''
@@ -1708,7 +1800,7 @@ try {
         }
     } finally {
         Stop-Notice2 $noticeProc2
-        try { $Host.UI.RawUI.WindowTitle = 'ActWin' } catch { }
+        try { $Host.UI.RawUI.WindowTitle = 'ActWin Tools by Savio' } catch { }
     }
     if ($ok) {
         Write-Host 'Kich hoat online thanh cong.'
@@ -1719,10 +1811,10 @@ try {
             Write-ActLog2 "Phase 2: Hoan thanh Digital License ($($conv2.Detail))"
             Clear-ActWinHistory2
             Remove-ActTempLogs2
-            Show-Info2 "Da kich hoat va chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`n5 ky tu cuoi: $last5`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin - Hoan thanh'
+            Show-Info2 "Da kich hoat va chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`n5 ky tu cuoi: $last5`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin Tools by Savio - Hoan thanh'
         } else {
             Write-Host "Chuyen sang Digital License that bai. Xem log tai: $ActLogFile2"
-            Show-Info2 "Da kich hoat Windows Pro thanh cong (5 ky tu cuoi: $last5), nhung buoc tu dong chuyen sang Digital License chua thanh cong.`r`nHay vao Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile2" 'ActWin - Canh bao Digital License'
+            Show-Info2 "Da kich hoat Windows Pro thanh cong (5 ky tu cuoi: $last5), nhung buoc tu dong chuyen sang Digital License chua thanh cong.`r`nHay vao Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile2" 'ActWin Tools by Savio - Canh bao Digital License'
         }
     } else {
         Write-Host 'Kich hoat online that bai.'
@@ -1790,10 +1882,10 @@ try {
                         Write-ActLog2 "Phase 2: Hoan thanh Digital License ($($conv2.Detail))"
                         Clear-ActWinHistory2
                         Remove-ActTempLogs2
-                        Show-Info2 "Da kich hoat ($cidSource2) va chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`n5 ky tu cuoi: $last5`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin - Hoan thanh'
+                        Show-Info2 "Da kich hoat ($cidSource2) va chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`n5 ky tu cuoi: $last5`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin Tools by Savio - Hoan thanh'
                     } else {
                         Write-Host "Chuyen sang Digital License that bai. Xem log tai: $ActLogFile2"
-                        Show-Info2 "Da kich hoat Windows Pro thanh cong (5 ky tu cuoi: $last5), nhung buoc tu dong chuyen sang Digital License chua thanh cong.`r`nHay vao Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile2" 'ActWin - Canh bao Digital License'
+                        Show-Info2 "Da kich hoat Windows Pro thanh cong (5 ky tu cuoi: $last5), nhung buoc tu dong chuyen sang Digital License chua thanh cong.`r`nHay vao Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile2" 'ActWin Tools by Savio - Canh bao Digital License'
                     }
                 } else {
                     Write-Host 'Kich hoat bang CID tu dong that bai.'
@@ -1813,16 +1905,16 @@ try {
                     $script:IidClipboardValue2 = $clipStr2
                 } catch { }
                 try { if (Test-Path $WorkDir) { Set-Content (Join-Path $WorkDir 'IID.txt') $iidText -Force -Encoding UTF8 } } catch { }
-                $iidResult = Show-TextForm2 'ActWin - Installation ID' 'Hai server Microsoft khong tu lay duoc CID. Hay copy tung step vao aka.ms/aoh de lay CID roi bam OK:' $iidText $true
+                $iidResult = Show-TextForm2 'ActWin Tools by Savio - Installation ID' 'Hai server Microsoft khong tu lay duoc CID. Hay copy tung step vao aka.ms/aoh de lay CID roi bam OK:' $iidText $true
                 if ($null -ne $iidResult) {
                     $attempt = 0
                     while ($attempt -lt 5 -and -not $ok) {
                         $attempt++
-                        $cidInput = Show-TextForm2 'ActWin - Nhap Confirmation ID (CID)' 'Paste toan bo CID vao day:' '' $false
+                        $cidInput = Show-TextForm2 'ActWin Tools by Savio - Nhap Confirmation ID (CID)' 'Paste toan bo CID vao day:' '' $false
                         if ($null -eq $cidInput) { break }
                         $cidDigits = ($cidInput -replace '[^0-9]', '')
                         if ($cidDigits.Length -lt 40) {
-                            Show-Info2 "CID vua nhap chi co $($cidDigits.Length) chu so (thuong la 48 chu so). Hay kiem tra lai." 'ActWin - CID chua hop le'
+                            Show-Info2 "CID vua nhap chi co $($cidDigits.Length) chu so (thuong la 48 chu so). Hay kiem tra lai." 'ActWin Tools by Savio - CID chua hop le'
                             continue
                         }
                         $atpOut = Invoke-Slmgr2 @('/atp', $cidDigits)
@@ -1845,30 +1937,30 @@ try {
                                 Write-ActLog2 "Phase 2: Hoan thanh Digital License (CID thu cong: $($conv2.Detail))"
                                 Clear-ActWinHistory2
                                 Remove-ActTempLogs2
-                                Show-Info2 "Da kich hoat va chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`n5 ky tu cuoi: $last5`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin - Hoan thanh'
+                                Show-Info2 "Da kich hoat va chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`n5 ky tu cuoi: $last5`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin Tools by Savio - Hoan thanh'
                             } else {
                                 Write-Host "Chuyen sang Digital License that bai. Xem log tai: $ActLogFile2"
-                                Show-Info2 "Da kich hoat bang CID thanh cong (5 ky tu cuoi: $last5), nhung chua chuyen duoc sang Digital License.`r`nHay vao Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile2" 'ActWin - Canh bao Digital License'
+                                Show-Info2 "Da kich hoat bang CID thanh cong (5 ky tu cuoi: $last5), nhung chua chuyen duoc sang Digital License.`r`nHay vao Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile2" 'ActWin Tools by Savio - Canh bao Digital License'
                             }
                         } else {
                             Write-ActLog2 "Thu cong lan $attempt chua thanh cong: $($atpOut.Trim())"
-                            Show-Info2 "Kich hoat bang CID chua thanh cong. Hay kiem tra lai CID va thu lai.`r`nLog chi tiet: $ActLogFile2" 'ActWin - CID chua thanh cong'
+                            Show-Info2 "Kich hoat bang CID chua thanh cong. Hay kiem tra lai CID va thu lai.`r`nLog chi tiet: $ActLogFile2" 'ActWin Tools by Savio - CID chua thanh cong'
                         }
                     }
                     if (-not $ok) {
                         Write-Host "Kich hoat that bai. Xem log tai: $ActLogFile2"
-                        Show-Info2 "Da dung kich hoat. May van la Pro nhung chua kich hoat.`r`nLog chi tiet: $ActLogFile2" 'ActWin - Chua kich hoat'
+                        Show-Info2 "Da dung kich hoat. May van la Pro nhung chua kich hoat.`r`nLog chi tiet: $ActLogFile2" 'ActWin Tools by Savio - Chua kich hoat'
                     }
                 }
             }
         } else {
             Write-Host "Khong lay duoc Installation ID. Xem log tai: $ActLogFile2"
-            Show-Info2 "Khong lay duoc Installation ID tu he thong.`r`nLog chi tiet: $ActLogFile2" 'ActWin - Khong lay duoc IID'
+            Show-Info2 "Khong lay duoc Installation ID tu he thong.`r`nLog chi tiet: $ActLogFile2" 'ActWin Tools by Savio - Khong lay duoc IID'
         }
     }
 } catch {
     Write-ActLog2 "Phase 2 exception: $($_.Exception.Message)"
-    Show-Info2 "Phase 2 gap loi: $($_.Exception.Message)`r`nLog chi tiet: $ActLogFile2" 'ActWin - Loi'
+    Show-Info2 "Phase 2 gap loi: $($_.Exception.Message)`r`nLog chi tiet: $ActLogFile2" 'ActWin Tools by Savio - Loi'
 } finally {
     try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue } catch { }
     try { Get-ChildItem $env:TEMP -Filter 'ActWin*' -ErrorAction SilentlyContinue | Remove-Item -Force -Recurse -ErrorAction SilentlyContinue } catch { }
@@ -1890,37 +1982,54 @@ $ErrorActionPreference = 'Stop'
 try {
     $Host.UI.RawUI.BackgroundColor = 'White'
     $Host.UI.RawUI.ForegroundColor = 'Black'
-    $Host.UI.RawUI.WindowTitle = 'ActWin'
+    $Host.UI.RawUI.WindowTitle = 'ActWin Tools by Savio'
     Clear-Host
 } catch { }
+Write-Host ''
+Write-Host 'ActWin Tools by Savio'
+Write-Host ''
 Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
 $CTask = '__CTASK__'
 $CFile = '__CFILE__'
 $CWorkDir = '__CWORKDIR__'
-function Show-InfoC($Text, $Title = 'ActWin') {
+function Show-InfoC($Text, $Title = 'ActWin Tools by Savio') {
     try {
+        try { [System.Windows.Forms.Application]::EnableVisualStyles() } catch { }
         $form = New-Object System.Windows.Forms.Form
         $form.Text = $Title
-        $form.Size = New-Object System.Drawing.Size(640, 400)
+        $form.ClientSize = New-Object System.Drawing.Size(620, 365)
+        $form.FormBorderStyle = 'FixedDialog'
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
         $form.StartPosition = 'CenterScreen'
         $form.TopMost = $true
         $box = New-Object System.Windows.Forms.TextBox
         $box.Multiline = $true
         $box.ScrollBars = 'Vertical'
         $box.ReadOnly = $true
+        $box.BackColor = [System.Drawing.SystemColors]::Window
+        $box.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
         $box.Text = $Text
         $box.Location = New-Object System.Drawing.Point(10, 10)
-        $box.Size = New-Object System.Drawing.Size(600, 300)
+        $box.Size = New-Object System.Drawing.Size(600, 302)
+        $box.TabIndex = 1
         $okBtn = New-Object System.Windows.Forms.Button
         $okBtn.Text = 'OK'
-        $okBtn.Location = New-Object System.Drawing.Point(525, 325)
+        $okBtn.Location = New-Object System.Drawing.Point(535, 323)
         $okBtn.Size = New-Object System.Drawing.Size(75, 30)
         $okBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $okBtn.TabIndex = 0
         $form.Controls.AddRange(@($box, $okBtn))
         $form.AcceptButton = $okBtn
-        $form.BringToFront()
-        $form.Activate()
-        [void]$form.ShowDialog()
+        $form.Add_Shown(({
+            $form.TopMost = $true
+            $form.Activate()
+            $form.BringToFront()
+            $box.SelectionLength = 0
+            $okBtn.Focus() | Out-Null
+        }).GetNewClosure())
+        try { [void]$form.ShowDialog() } finally { $form.Dispose() }
     } catch { Write-Host $Text }
 }
 try {
@@ -1954,12 +2063,12 @@ try { if (Test-Path `$wd) { Remove-Item `$wd -Force -Recurse -ErrorAction Silent
             $atd = Join-Path $env:TEMP 'acti-temp'
             if (Test-Path $atd) { Remove-Item $atd -Force -Recurse -ErrorAction SilentlyContinue }
         } catch { }
-        Show-InfoC 'Da hoan thanh upgrade len Windows Pro (khong kich hoat).' 'ActWin - Da len Pro'
+        Show-InfoC 'Da hoan thanh upgrade len Windows Pro (khong kich hoat).' 'ActWin Tools by Savio - Da len Pro'
     } else {
-        Show-InfoC 'May chua len Pro. Hay chay lai acti-win.ps1 va chon lai.' 'ActWin - Chua len Pro'
+        Show-InfoC 'May chua len Pro. Hay chay lai acti-win.ps1 va chon lai.' 'ActWin Tools by Savio - Chua len Pro'
     }
 } catch {
-    Show-InfoC "Don dep gap loi: $($_.Exception.Message)" 'ActWin - Loi'
+    Show-InfoC "Don dep gap loi: $($_.Exception.Message)" 'ActWin Tools by Savio - Loi'
 } finally {
     try { Unregister-ScheduledTask -TaskName $CTask -Confirm:$false -ErrorAction SilentlyContinue } catch { }
     try { Unregister-ScheduledTask -TaskName 'ActWin-Phase2' -Confirm:$false -ErrorAction SilentlyContinue } catch { }
@@ -1980,7 +2089,7 @@ if (-not (Test-IsAdmin)) {
             Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $cmd
         }
     } catch {
-        Show-Info "Vui long chay PowerShell voi quyen Administrator (Run as Administrator): $($_.Exception.Message)" 'ActWin - Can quyen Admin'
+        Show-Info "Vui long chay PowerShell voi quyen Administrator (Run as Administrator): $($_.Exception.Message)" 'ActWin Tools by Savio - Can quyen Admin'
     }
     exit
 }
@@ -1996,7 +2105,7 @@ try {
     if ($menuChoice -eq '2') {
         if ($isPro) {
             Remove-ActTempLogs
-            Show-Info 'May da la Windows Pro. Lua chon 2 chi upgrade, khong can lam gi them va khong kich hoat.' 'ActWin - Da la Pro'
+            Show-Info 'May da la Windows Pro. Lua chon 2 chi upgrade, khong can lam gi them va khong kich hoat.' 'ActWin Tools by Savio - Da la Pro'
             exit
         }
         Write-ActLog 'Lua chon 2: Chuan bi upgrade Home -> Pro (khong kich hoat).'
@@ -2019,7 +2128,7 @@ try {
         $prevEapCpk2 = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try { & changepk.exe /ProductKey $GenericProKey 2>$null | Out-Null } catch { } finally { $ErrorActionPreference = $prevEapCpk2 }
-        Show-Info 'Dang chuan bi upgrade len Pro, khong kich hoat theo lua chon 2. Dung tat may. May se tu khoi dong lai khi chuan bi xong, sau khi dang nhap lai task don dep se tu xoa task cua ActWin va file tam cua ActWin. Neu khong thay man hinh Preparing va may khong tu khoi dong lai, hay khoi dong lai thu cong - task don dep van con va se chay luc dang nhap.' 'ActWin - Dang chuan bi upgrade'
+        Show-Info 'Dang chuan bi upgrade len Pro, khong kich hoat theo lua chon 2. Dung tat may. May se tu khoi dong lai khi chuan bi xong, sau khi dang nhap lai task don dep se tu xoa task cua ActWin va file tam cua ActWin. Neu khong thay man hinh Preparing va may khong tu khoi dong lai, hay khoi dong lai thu cong - task don dep van con va se chay luc dang nhap.' 'ActWin Tools by Savio - Dang chuan bi upgrade'
         exit
     }
 
@@ -2040,10 +2149,10 @@ try {
                     Write-ActLog "Hoan thanh Digital License ($($conv.Detail))"
                     Clear-ActWinHistory
                     Remove-ActTempLogs
-                    Show-Info "May da kich hoat san voi key $last5 va da chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin - Hoan thanh'
+                    Show-Info "May da kich hoat san voi key $last5 va da chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin Tools by Savio - Hoan thanh'
                 } else {
                     Write-Host "Chuyen sang Digital License that bai. Xem log tai: $ActLogFile"
-                    Show-Info "May da kich hoat san voi key $last5, nhung buoc tu dong chuyen sang Digital License chua thanh cong.`r`nHay mo Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile" 'ActWin - Canh bao Digital License'
+                    Show-Info "May da kich hoat san voi key $last5, nhung buoc tu dong chuyen sang Digital License chua thanh cong.`r`nHay mo Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile" 'ActWin Tools by Savio - Canh bao Digital License'
                 }
                 exit
             }
@@ -2055,10 +2164,10 @@ try {
                     Write-ActLog "Hoan thanh Digital License ($($conv.Detail))"
                     Clear-ActWinHistory
                     Remove-ActTempLogs
-                    Show-Info "Da kich hoat va chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`n5 ky tu cuoi: $last5`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin - Hoan thanh'
+                    Show-Info "Da kich hoat va chuyen doi thanh cong sang Ban quyen ky thuat so (Digital License)!`r`n5 ky tu cuoi: $last5`r`nKhi cai lai Win tren may nay se tu dong nhan ban quyen." 'ActWin Tools by Savio - Hoan thanh'
                 } else {
                     Write-Host "Chuyen sang Digital License that bai. Xem log tai: $ActLogFile"
-                    Show-Info "Da kich hoat Windows Pro thanh cong (5 ky tu cuoi: $last5), nhung buoc tu dong chuyen sang Digital License chua thanh cong.`r`nNeu Settings chua bao Digital license, hay vao Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile" 'ActWin - Canh bao Digital License'
+                    Show-Info "Da kich hoat Windows Pro thanh cong (5 ky tu cuoi: $last5), nhung buoc tu dong chuyen sang Digital License chua thanh cong.`r`nNeu Settings chua bao Digital license, hay vao Settings > System > Activation > Change product key de nhap de key nay.`r`nLog chi tiet: $ActLogFile" 'ActWin Tools by Savio - Canh bao Digital License'
                 }
             } else {
                 # Already-Pro machine: same phone flow as phase 2
@@ -2100,8 +2209,8 @@ try {
     $prevEapCpk1 = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try { & changepk.exe /ProductKey $GenericProKey 2>$null | Out-Null } catch { } finally { $ErrorActionPreference = $prevEapCpk1 }
-    Show-Info 'Dang chuan bi upgrade len Pro. Dung tat may. May se tu khoi dong lai khi chuan bi xong, sau khi dang nhap lai phase 2 se tu dong kich hoat va chuyen sang Digital License.' 'ActWin - Dang chuan bi upgrade'
+    Show-Info 'Dang chuan bi upgrade len Pro. Dung tat may. May se tu khoi dong lai khi chuan bi xong, sau khi dang nhap lai phase 2 se tu dong kich hoat va chuyen sang Digital License.' 'ActWin Tools by Savio - Dang chuan bi upgrade'
 } catch {
     Write-ActLog "Main exception: $($_.Exception.Message)"
-    Show-Info "ActWin gap loi: $($_.Exception.Message)`r`nLog chi tiet: $ActLogFile" 'ActWin - Loi'
+    Show-Info "ActWin gap loi: $($_.Exception.Message)`r`nLog chi tiet: $ActLogFile" 'ActWin Tools by Savio - Loi'
 }
