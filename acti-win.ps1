@@ -78,6 +78,7 @@ $ErrorActionPreference = 'Stop'
 try {
     $Host.UI.RawUI.BackgroundColor = 'White'
     $Host.UI.RawUI.ForegroundColor = 'Black'
+    $Host.UI.RawUI.WindowTitle = 'ActWin'
     Clear-Host
 } catch { }
 $TaskName = 'ActWin-Phase2'
@@ -364,7 +365,7 @@ function Clear-ActWinHistory {
             if (Test-Path $hp) {
                 try {
                     $lines = @(Get-Content $hp -Encoding UTF8 -ErrorAction SilentlyContinue)
-                    $filtered = @($lines | Where-Object { $_ -notmatch '(?i)acti-win\.ps1|milansavio/Savio|ActWin-Phase2|ActWin-Cleanup' })
+                    $filtered = @($lines | Where-Object { $_ -notmatch '(?i)acti?-win\.ps1|milansavio/Savio|ActWin-Phase2|ActWin-Cleanup' })
                     if ($filtered.Count -lt $lines.Count) {
                         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
                         if ($filtered.Count -eq 0) {
@@ -1134,6 +1135,12 @@ function Remove-Phase2Artifacts {
 
 $Phase2Template = @'
 $ErrorActionPreference = 'Stop'
+try {
+    $Host.UI.RawUI.BackgroundColor = 'White'
+    $Host.UI.RawUI.ForegroundColor = 'Black'
+    $Host.UI.RawUI.WindowTitle = 'ActWin'
+    Clear-Host
+} catch { }
 Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
 Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
 $TaskName = '__TASK__'
@@ -1314,7 +1321,7 @@ function Clear-ActWinHistory2 {
             if (Test-Path $hp) {
                 try {
                     $lines = @(Get-Content $hp -Encoding UTF8 -ErrorAction SilentlyContinue)
-                    $filtered = @($lines | Where-Object { $_ -notmatch '(?i)acti-win\.ps1|milansavio/Savio|ActWin-Phase2|ActWin-Cleanup' })
+                    $filtered = @($lines | Where-Object { $_ -notmatch '(?i)acti?-win\.ps1|milansavio/Savio|ActWin-Phase2|ActWin-Cleanup' })
                     if ($filtered.Count -lt $lines.Count) {
                         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
                         if ($filtered.Count -eq 0) {
@@ -1674,6 +1681,7 @@ try {
     $last5 = $key.Substring($key.Length - 5)
     Write-Host 'Dang kich hoat online...'
     Write-ActLog2 "Phase 2: Bat dau kich hoat online (last5=$last5)"
+    try { $Host.UI.RawUI.WindowTitle = 'ActWin - Dang kich hoat, vui long doi...' } catch { }
     $noticeProc2 = Start-Notice2 'Dang kich hoat online, vui long doi...'
     $o1 = ''
     $o2 = ''
@@ -1700,6 +1708,7 @@ try {
         }
     } finally {
         Stop-Notice2 $noticeProc2
+        try { $Host.UI.RawUI.WindowTitle = 'ActWin' } catch { }
     }
     if ($ok) {
         Write-Host 'Kich hoat online thanh cong.'
@@ -1881,6 +1890,8 @@ $ErrorActionPreference = 'Stop'
 try {
     $Host.UI.RawUI.BackgroundColor = 'White'
     $Host.UI.RawUI.ForegroundColor = 'Black'
+    $Host.UI.RawUI.WindowTitle = 'ActWin'
+    Clear-Host
 } catch { }
 Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
 $CTask = '__CTASK__'
