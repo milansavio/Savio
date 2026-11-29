@@ -153,6 +153,15 @@ function Test-IsAdmin {
     $p = New-Object Security.Principal.WindowsPrincipal($id)
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
+function Format-ProKeyText($RawText) {
+    $clean = ([string]$RawText -replace '[^A-Za-z0-9]', '').ToUpper()
+    if ($clean.Length -gt 25) { $clean = $clean.Substring(0, 25) }
+    $parts = @()
+    for ($i = 0; $i -lt $clean.Length; $i += 5) {
+        $parts += $clean.Substring($i, [Math]::Min(5, $clean.Length - $i))
+    }
+    return ($parts -join '-')
+}
 function Get-ProKeyForm {
     try {
         try { [System.Windows.Forms.Application]::EnableVisualStyles() } catch { }
@@ -171,10 +180,31 @@ function Get-ProKeyForm {
         $label.Location = New-Object System.Drawing.Point(10, 14)
         $label.Size = New-Object System.Drawing.Size(520, 24)
         $box = New-Object System.Windows.Forms.TextBox
-        $box.Font = New-Object System.Drawing.Font('Consolas', 10)
+        $box.Font = New-Object System.Drawing.Font('Consolas', 10.5)
         $box.Location = New-Object System.Drawing.Point(10, 44)
         $box.Size = New-Object System.Drawing.Size(520, 26)
         $box.TabIndex = 0
+        $fmtState = @{ Busy = $false }
+        $box.Add_TextChanged(({
+            if ($fmtState.Busy) { return }
+            $fmtState.Busy = $true
+            try {
+                $raw = [string]$box.Text
+                $sel = [Math]::Max(0, [Math]::Min($box.SelectionStart, $raw.Length))
+                $alnumBefore = ($raw.Substring(0, $sel) -replace '[^A-Za-z0-9]', '').Length
+                $formatted = Format-ProKeyText $raw
+                $cleanLen = ($formatted -replace '-', '').Length
+                $clampedBefore = [Math]::Min($alnumBefore, $cleanLen)
+                $newSel = if ($clampedBefore -le 0) { 0 } else { $clampedBefore + [Math]::Floor(($clampedBefore - 1) / 5) }
+                if ($raw -ne $formatted) {
+                    $box.Text = $formatted
+                    $box.SelectionStart = [Math]::Min($newSel, $formatted.Length)
+                    $box.SelectionLength = 0
+                }
+            } finally {
+                $fmtState.Busy = $false
+            }
+        }).GetNewClosure())
         $okBtn = New-Object System.Windows.Forms.Button
         $okBtn.Text = 'OK'
         $okBtn.Location = New-Object System.Drawing.Point(370, 92)
@@ -210,8 +240,8 @@ function Get-ProKey {
         catch { $input = $null }
         if ($null -eq $input) { return $null }
         if ([string]::IsNullOrWhiteSpace($input)) { return $null }
-        $key = $input.Trim().ToUpper() -replace '\s+', ''
-        if ($key -match '^[A-Z0-9]{5}(-[A-Z0-9]{5}){4}$') { return $key }
+        $rawClean = ($input.Trim().ToUpper() -replace '[\s-]+', '')
+        if ($rawClean -match '^[A-Z0-9]{25}$') { return (Format-ProKeyText $rawClean) }
         Show-Info 'Key chua dung dinh dang 5 nhom x 5 ky tu. Vi du: XXXXX-XXXXX-XXXXX-XXXXX-XXXXX' 'ActWin Tools by Savio - Key chua hop le'
     }
 }
