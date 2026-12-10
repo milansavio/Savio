@@ -42,6 +42,8 @@ $script:LogFile = Join-Path $script:LogDir 'ChangeLang.log'
 $script:PauseBackupFile = Join-Path $script:WorkRoot 'wu_pause_backup.json'
 $script:LangLockTaskName = 'Savio-LangLock'
 $script:LangLockScript = Join-Path $script:WorkRoot 'LangLock.ps1'
+$script:FinalizeTaskName = 'Savio-LangFinalize'
+$script:FinalizeScript = Join-Path $script:WorkRoot 'LangFinalize.ps1'
 
 # Ensure TLS 1.2 + TLS 1.3 (where supported)
 try {
@@ -1113,14 +1115,22 @@ function Install-FromWindowsUpdate {
     if ($Mode -eq 'Full' -or $Mode -eq 'Display') {
         if (Get-Command 'Install-Language' -ErrorAction SilentlyContinue) {
             try {
-                if ($Mode -eq 'Display') {
-                    Install-Language -Language $Tag -ExcludeFeatures -ErrorAction Stop | Out-Null
+                # Always pass -ExcludeFeatures (Language.Basic is already installed above) and cap timeout at 180s
+                # so broken Store/WU (e.g. 0x80073CF1) does not stall for 15-20 minutes before UUPDump fallback.
+                $psExe = Join-Path $PSHOME 'powershell.exe'
+                if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+                $ilCmd = "Install-Language -Language '$Tag' -ExcludeFeatures -ErrorAction Stop | Out-Null"
+                $encIl = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($ilCmd))
+                Write-AppLog "Dang goi Install-Language ($Tag -ExcludeFeatures, gioi han cho 180s)..." 'INFO' $Sync
+                $resIl = Invoke-CapturedProcess -FilePath $psExe -Arguments "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encIl" -TimeoutMs 180000
+                if ($resIl.ExitCode -eq 0) {
+                    Write-AppLog "Install-Language ($Tag) hoan tat." 'OK' $Sync
                 } else {
-                    Install-Language -Language $Tag -ErrorAction Stop | Out-Null
+                    $errDetail = if ($resIl.StdErr) { ($resIl.StdErr -split "`r?`n" | Select-Object -First 3) -join ' ' } else { "ExitCode=$($resIl.ExitCode)" }
+                    Write-AppLog "Install-Language ($Tag) khong thanh cong: $errDetail" 'WARN' $Sync
                 }
-                Write-AppLog "Install-Language ($Tag) hoan tat." 'OK' $Sync
             } catch {
-                Write-AppLog "Install-Language ($Tag) khong thanh cong: $($_.Exception.Message)" 'WARN' $Sync
+                Write-AppLog "Install-Language ($Tag) khong thanh cong / qua thoi gian cho: $($_.Exception.Message)" 'WARN' $Sync
             }
         } else {
             Write-AppLog 'Windows nay khong co lenh Install-Language (Win 10 cu), chuyen sang kenh du phong.' 'WARN' $Sync
@@ -1586,6 +1596,7 @@ if (Get-Command Set-SystemPreferredUILanguage -ErrorAction SilentlyContinue) {
 }
 Set-WinUILanguageOverride -Language `$Target | Out-Null
 
+`$baseRoot = (`$Target -split '-')[0].ToLowerInvariant()
 `$existing = @(Get-WinUserLanguageList | ForEach-Object { `$_.LanguageTag })
 `$newOrder = New-WinUserLanguageList -Language `$Target
 foreach (`$item in @($langListItems)) {
@@ -1594,7 +1605,7 @@ foreach (`$item in @($langListItems)) {
     }
 }
 foreach (`$old in `$existing) {
-    if (-not (`$newOrder.LanguageTag -contains `$old)) {
+    if (`$old -ine `$Target -and `$old.ToLowerInvariant() -ne `$baseRoot -and -not (`$newOrder.LanguageTag -contains `$old)) {
         `$newOrder.Add(`$old)
     }
 }
@@ -1606,7 +1617,7 @@ Add-Content -Path `$LogPath -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') +
 
     $psExe = Join-Path $PSHOME 'powershell.exe'
     if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
-    $tr = "`"$psExe`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$($script:LangLockScript)`""
+    $tr = "`"$psExe`" -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$($script:LangLockScript)`""
     try {
         $null = Invoke-CapturedProcess -FilePath 'schtasks.exe' -Arguments "/Delete /TN `"$($script:LangLockTaskName)`" /F" -TimeoutMs 15000
     } catch { }
@@ -1616,6 +1627,209 @@ Add-Content -Path `$LogPath -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') +
         Write-AppLog "Da tao tac vu $($script:LangLockTaskName) (tre 20s sau dang nhap)." 'OK' $Sync
     } else {
         Write-AppLog "Khong tao duoc tac vu $($script:LangLockTaskName) (ExitCode=$($p.ExitCode)): $($p.StdErr)" 'WARN' $Sync
+    }
+}
+
+function Test-LanguageTagMatch {
+    param([string]$Actual, [string]$Target)
+    if ([string]::IsNullOrWhiteSpace($Actual) -or [string]::IsNullOrWhiteSpace($Target)) { return $false }
+    $a = $Actual.Trim().ToLowerInvariant()
+    $t = $Target.Trim().ToLowerInvariant()
+    if ($a -eq $t) { return $true }
+    # Distinguish regional variants that share a root (zh-cn vs zh-tw, en-us vs en-gb)
+    if ($t -in @('zh-cn', 'zh-tw', 'en-us', 'en-gb') -and $a.Contains('-')) {
+        return ($a -eq $t)
+    }
+    return (($a -split '-')[0] -eq ($t -split '-')[0])
+}
+
+function Set-UserPreferredLanguageFirst {
+    param(
+        [string]$TargetTag,
+        [bool]$KeepEnUsSecond,
+        [hashtable]$Sync = $null
+    )
+    $meta = Resolve-LanguageMeta -Tag $TargetTag
+    $normTag = $meta.Tag
+    $baseRoot = ($normTag -split '-')[0].ToLowerInvariant()
+
+    # Build deduplicated ordered list of language tags (target at index 0)
+    $existingTags = @()
+    try {
+        $existingTags = @(Get-WinUserLanguageList -ErrorAction Stop | ForEach-Object { $_.LanguageTag })
+    } catch { }
+
+    $orderedTags = New-Object System.Collections.Generic.List[string]
+    $orderedTags.Add($normTag)
+    if ($KeepEnUsSecond -and ($normTag -ine 'en-US')) {
+        $orderedTags.Add('en-US')
+    }
+    foreach ($old in $existingTags) {
+        if ([string]::IsNullOrWhiteSpace($old)) { continue }
+        $isDupTarget = ($old -ieq $normTag) -or ($old.ToLowerInvariant() -eq $baseRoot)
+        if ($isDupTarget) { continue }
+        $already = $false
+        foreach ($x in $orderedTags) { if ($x -ieq $old) { $already = $true; break } }
+        if (-not $already) { $orderedTags.Add($old) }
+    }
+
+    # Layer 1: Native Set-WinUserLanguageList in current STA thread
+    try {
+        $newList = New-WinUserLanguageList -Language $orderedTags[0]
+        for ($i = 1; $i -lt $orderedTags.Count; $i++) {
+            $newList.Add($orderedTags[$i])
+        }
+        Set-WinUserLanguageList -LanguageList $newList -Force -ErrorAction Stop | Out-Null
+    } catch {
+        Write-AppLog "Set-WinUserLanguageList (Layer 1) bao loi: $($_.Exception.Message)" 'WARN' $Sync
+    }
+
+    $verify1 = @()
+    try { $verify1 = @(Get-WinUserLanguageList -ErrorAction SilentlyContinue | ForEach-Object { $_.LanguageTag }) } catch { }
+    if ($verify1.Count -gt 0 -and (Test-LanguageTagMatch -Actual $verify1[0] -Target $normTag)) {
+        Write-AppLog "Da dat $normTag len dau Preferred Languages (UserList: $($verify1 -join ', '))." 'OK' $Sync
+        return $true
+    }
+
+    # Layer 2: Retry inside a clean STA powershell.exe child process
+    try {
+        $psExe = Join-Path $PSHOME 'powershell.exe'
+        if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+        $tagLiterals = ($orderedTags | ForEach-Object { "'$_'" }) -join ', '
+        $staCmd = @"
+`$ErrorActionPreference = 'Stop'
+`$tags = @($tagLiterals)
+`$list = New-WinUserLanguageList -Language `$tags[0]
+for (`$i = 1; `$i -lt `$tags.Count; `$i++) { `$list.Add(`$tags[`$i]) }
+Set-WinUserLanguageList -LanguageList `$list -Force
+"@
+        $enc = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($staCmd))
+        $r2 = Invoke-CapturedProcess -FilePath $psExe -Arguments "-NoProfile -STA -ExecutionPolicy Bypass -EncodedCommand $enc" -TimeoutMs 30000
+        if ($r2.ExitCode -ne 0) {
+            Write-AppLog "Set-WinUserLanguageList (Layer 2 STA) bao loi (Exit=$($r2.ExitCode)): $($r2.StdErr)" 'WARN' $Sync
+        }
+    } catch {
+        Write-AppLog "Set-WinUserLanguageList (Layer 2 STA) ngoai le: $($_.Exception.Message)" 'WARN' $Sync
+    }
+
+    $verify2 = @()
+    try { $verify2 = @(Get-WinUserLanguageList -ErrorAction SilentlyContinue | ForEach-Object { $_.LanguageTag }) } catch { }
+    if ($verify2.Count -gt 0 -and (Test-LanguageTagMatch -Actual $verify2[0] -Target $normTag)) {
+        Write-AppLog "Da dat $normTag len dau Preferred Languages qua STA child (UserList: $($verify2 -join ', '))." 'OK' $Sync
+        return $true
+    }
+
+    # Layer 3: Direct Registry write to HKCU\Control Panel\International\User Profile
+    try {
+        Write-AppLog "Ap dung Layer 3: Ghi truc tiep HKCU User Profile\Languages cho $normTag..." 'WARN' $Sync
+        $upKey = 'HKCU:\Control Panel\International\User Profile'
+        Set-SafeRegistryValue $upKey 'Languages' 'MultiString' ([string[]]$orderedTags.ToArray())
+        $langSub = Join-Path $upKey $normTag
+        if (-not (Test-Path -LiteralPath $langSub)) { New-Item -Path $langSub -Force | Out-Null }
+        $sampleObj = (New-WinUserLanguageList -Language $normTag)[0]
+        if ($sampleObj -and $sampleObj.InputMethodTips) {
+            $idxTip = 1
+            foreach ($tip in $sampleObj.InputMethodTips) {
+                Set-SafeRegistryValue $langSub $tip 'DWord' $idxTip
+                $idxTip++
+            }
+        }
+    } catch {
+        Write-AppLog "Loi khi ghi truc tiep User Profile Registry: $($_.Exception.Message)" 'WARN' $Sync
+    }
+
+    $verify3 = @()
+    try { $verify3 = @(Get-WinUserLanguageList -ErrorAction SilentlyContinue | ForEach-Object { $_.LanguageTag }) } catch { }
+    if ($verify3.Count -gt 0 -and (Test-LanguageTagMatch -Actual $verify3[0] -Target $normTag)) {
+        Write-AppLog "Da xac nhan $normTag o dau Preferred Languages sau Layer 3 (UserList: $($verify3 -join ', '))." 'OK' $Sync
+        return $true
+    }
+    Write-AppLog "Chua xac nhan duoc UserList[0]=$normTag truoc khi khoi dong lai (hien tai: $($verify3 -join ', '))." 'WARN' $Sync
+    return $false
+}
+
+function Register-PostRebootFinalizeTask {
+    param(
+        [string]$TargetTag,
+        [string]$HexId,
+        [bool]$IsLip,
+        [hashtable]$Sync = $null
+    )
+    Initialize-SavioFolders
+    $keepEn = ($IsLip -and ($TargetTag -ine 'en-US'))
+    $finContent = @"
+`$ErrorActionPreference = 'SilentlyContinue'
+`$Target = '$TargetTag'
+`$KeepEn = `$$keepEn
+`$LogPath = '$($script:LogFile)'
+
+function Write-FinLog([string]`$m) {
+    try {
+        `$line = "[{0}] [FINALIZE] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), `$m
+        [System.IO.File]::AppendAllText(`$LogPath, (`$line + "`r`n"), (New-Object System.Text.UTF8Encoding(`$false)))
+    } catch { }
+}
+
+Write-FinLog "Chay hau khoi dong cho `$Target..."
+if (Get-Command Set-SystemPreferredUILanguage -ErrorAction SilentlyContinue) {
+    try { Set-SystemPreferredUILanguage -Language `$Target -ErrorAction Stop | Out-Null; Write-FinLog "Set-SystemPreferredUILanguage OK" }
+    catch { Write-FinLog ("Set-SystemPreferredUILanguage loi: " + `$_.Exception.Message) }
+}
+try { Set-WinUILanguageOverride -Language `$Target -ErrorAction Stop | Out-Null } catch { }
+
+try {
+    `$baseRoot = (`$Target -split '-')[0].ToLowerInvariant()
+    `$existing = @(Get-WinUserLanguageList | ForEach-Object { `$_.LanguageTag })
+    `$newList = New-WinUserLanguageList -Language `$Target
+    if (`$KeepEn -and -not (`$newList.LanguageTag -contains 'en-US')) { `$newList.Add('en-US') }
+    foreach (`$old in `$existing) {
+        if (`$old -ine `$Target -and `$old.ToLowerInvariant() -ne `$baseRoot -and -not (`$newList.LanguageTag -contains `$old)) {
+            `$newList.Add(`$old)
+        }
+    }
+    Set-WinUserLanguageList -LanguageList `$newList -Force -ErrorAction Stop | Out-Null
+    Write-FinLog ("UserList sau finalize: " + ((Get-WinUserLanguageList | ForEach-Object { `$_.LanguageTag }) -join ', '))
+} catch {
+    Write-FinLog ("Set-WinUserLanguageList loi: " + `$_.Exception.Message)
+}
+
+if (Get-Command Copy-UserInternationalSettingsToSystem -ErrorAction SilentlyContinue) {
+    try { Copy-UserInternationalSettingsToSystem -WelcomeScreen `$true -NewUser `$true -ErrorAction SilentlyContinue | Out-Null } catch { }
+}
+
+try {
+    Get-Process -Name 'SystemSettings' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -Path (Join-Path `$env:SystemDrive 'Users') -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        `$cpBase = Join-Path `$_.FullName 'AppData\Local\Packages\windows.immersivecontrolpanel_cw5n1h2txyewy'
+        if (Test-Path -LiteralPath `$cpBase) {
+            Remove-Item -LiteralPath (Join-Path `$cpBase 'LocalState') -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path `$cpBase 'TempState') -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+} catch { }
+
+try { Start-ScheduledTask -TaskPath '\Microsoft\Windows\LanguageComponentsInstaller\' -TaskName 'ReconcileLanguageResources' -ErrorAction SilentlyContinue } catch { }
+
+# One-shot self-cleanup
+try { Unregister-ScheduledTask -TaskName '$($script:FinalizeTaskName)' -Confirm:`$false -ErrorAction SilentlyContinue } catch { }
+try { Start-Process -FilePath 'schtasks.exe' -ArgumentList '/Delete', '/TN', '$($script:FinalizeTaskName)', '/F' -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue } catch { }
+Write-FinLog "Hoan tat hau khoi dong va tu xoa tac vu $($script:FinalizeTaskName)."
+Remove-Item -LiteralPath '$($script:FinalizeScript)' -Force -ErrorAction SilentlyContinue
+"@
+    [System.IO.File]::WriteAllText($script:FinalizeScript, $finContent, (New-Object System.Text.UTF8Encoding($false)))
+
+    $psExe = Join-Path $PSHOME 'powershell.exe'
+    if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+    $tr = "`"$psExe`" -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$($script:FinalizeScript)`""
+    try {
+        $null = Invoke-CapturedProcess -FilePath 'schtasks.exe' -Arguments "/Delete /TN `"$($script:FinalizeTaskName)`" /F" -TimeoutMs 15000
+    } catch { }
+    $createArgs = "/Create /TN `"$($script:FinalizeTaskName)`" /TR `"$($tr.Replace('"', '\"'))`" /SC ONLOGON /DELAY 0000:10 /RL HIGHEST /F"
+    $p = Invoke-CapturedProcess -FilePath 'schtasks.exe' -Arguments $createArgs -TimeoutMs 20000
+    if ($p.ExitCode -eq 0) {
+        Write-AppLog "Da dat tac vu hoan tat 1 lan sau khoi dong ($($script:FinalizeTaskName)) de dong bo SysPref & Preferred Languages sau khi CBS nap xong goi." 'OK' $Sync
+    } else {
+        Write-AppLog "Khong tao duoc tac vu $($script:FinalizeTaskName) (ExitCode=$($p.ExitCode)): $($p.StdErr)" 'WARN' $Sync
     }
 }
 
@@ -1641,7 +1855,43 @@ function Apply-DisplayLanguageSettings {
     Write-AppLog "Dang ap dung ngon ngu hien thi he thong ($normTag / HEX=$hexId)..." 'INFO' $Sync
     Set-UiProgress -Sync $Sync -Status "Dang cau hinh cac lop hien thi Windows cho $normTag..." -Style 'Marquee'
 
-    # 1) Nls\Language: Critical fix! For LIP (vi-VN), InstallLanguage MUST stay on base full MUI (0409 en-US if installed)
+    $prefArr = if ($meta.IsLip -and ($normTag -ine 'en-US')) { @($normTag, 'en-US') } else { @($normTag) }
+
+    # 1) User Preferred Language List FIRST (so Modern Settings & Store Apps use target language, and Copy-UserInternationalSettingsToSystem copies the new list!)
+    $keepEnSecond = ($meta.IsLip -and ($normTag -ine 'en-US') -and (Test-FullMuiInstalled -Tag 'en-US'))
+    $userListOk = Set-UserPreferredLanguageFirst -TargetTag $normTag -KeepEnUsSecond $keepEnSecond -Sync $Sync
+
+    # 2) User UI Override & Desktop/MUI Pending Registry keys
+    try {
+        Set-WinUILanguageOverride -Language $normTag -ErrorAction Stop | Out-Null
+    } catch {
+        Write-AppLog "Set-WinUILanguageOverride ($normTag) bao loi: $($_.Exception.Message)" 'WARN' $Sync
+    }
+    try {
+        Set-SafeRegistryValue 'HKCU:\Control Panel\International' 'LocaleName' 'String' $normTag
+        Set-SafeRegistryValue 'HKCU:\Control Panel\Desktop' 'PreferredUILanguages' 'MultiString' ([string[]]$prefArr)
+        Set-SafeRegistryValue 'HKCU:\Control Panel\Desktop' 'PreferredUILanguagesPending' 'MultiString' ([string[]]$prefArr)
+        Set-SafeRegistryValue 'HKCU:\Control Panel\Desktop\MuiCached' 'MachinePreferredUILanguages' 'MultiString' ([string[]]$prefArr)
+    } catch { }
+
+    # 3) System Preferred UI & HKLM MUI\Settings + Nls\Language
+    # Note: When a CAB was just added via Add-WindowsPackage -NoRestart, CBS marks it InstallPending until reboot,
+    # so Set-SystemPreferredUILanguage may reject it pre-reboot; we also write MUI\Settings + schedule post-reboot finalize.
+    $sysPrefOk = $false
+    try {
+        if (Get-Command Set-SystemPreferredUILanguage -ErrorAction SilentlyContinue) {
+            Set-SystemPreferredUILanguage -Language $normTag -ErrorAction Stop | Out-Null
+            $sysPrefOk = $true
+        }
+    } catch {
+        Write-AppLog "Set-SystemPreferredUILanguage ($normTag) chua ap dung duoc truoc khi khoi dong lai ($($_.Exception.Message)); se ghi Registry va hoan tat tu dong sau reboot." 'WARN' $Sync
+    }
+
+    try {
+        Set-SafeRegistryValue 'HKLM:\SYSTEM\CurrentControlSet\Control\MUI\Settings' 'PreferredUILanguages' 'MultiString' ([string[]]$prefArr)
+    } catch { }
+
+    # Nls\Language: For LIP (vi-VN), InstallLanguage MUST stay on base full MUI (0409 en-US if installed)
     # so Windows doesn't reject LIP as InstallLanguage and revert to OEM MUI on boot!
     $installHex = $hexId
     if ($meta.IsLip -and (Test-FullMuiInstalled -Tag 'en-US')) {
@@ -1655,44 +1905,15 @@ function Apply-DisplayLanguageSettings {
     Set-SafeRegistryValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\Language' 'InstallLanguage' 'String' $installHex
     Set-SafeRegistryValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\Language' 'Default' 'String' $hexId
 
-    # 2) System Preferred UI & User UI Override
-    try {
-        if (Get-Command Set-SystemPreferredUILanguage -ErrorAction SilentlyContinue) {
-            Set-SystemPreferredUILanguage -Language $normTag -ErrorAction SilentlyContinue | Out-Null
-        }
-    } catch { }
-    try { Set-WinUILanguageOverride -Language $normTag -ErrorAction SilentlyContinue | Out-Null } catch { }
-
-    # 3) User HKCU Registry & Ordered Language List (target first, en-US fallback for LIP, preserve other keyboards)
-    try {
-        Set-SafeRegistryValue 'HKCU:\Control Panel\International' 'LocaleName' 'String' $normTag
-        $prefArr = if ($meta.IsLip -and ($normTag -ine 'en-US')) { @($normTag, 'en-US') } else { @($normTag) }
-        Set-SafeRegistryValue 'HKCU:\Control Panel\Desktop' 'PreferredUILanguages' 'MultiString' ([string[]]$prefArr)
-
-        $existingList = @(Get-WinUserLanguageList -ErrorAction SilentlyContinue | ForEach-Object { $_.LanguageTag })
-        $newList = New-WinUserLanguageList -Language $normTag
-        if ($meta.IsLip -and ($normTag -ine 'en-US') -and (Test-FullMuiInstalled -Tag 'en-US')) {
-            if (-not ($newList.LanguageTag -contains 'en-US')) { $newList.Add('en-US') }
-        }
-        foreach ($oldTag in $existingList) {
-            if (-not ($newList.LanguageTag -contains $oldTag)) {
-                $newList.Add($oldTag)
-            }
-        }
-        Set-WinUserLanguageList -LanguageList $newList -Force -ErrorAction SilentlyContinue | Out-Null
-    } catch {
-        Write-AppLog "Canh bao khi cap nhat danh sach ngon ngu User: $($_.Exception.Message)" 'WARN' $Sync
-    }
-
-    # 4) Sync Welcome Screen & System Accounts (prevents login screen/system fallback revert)
+    # 4) Sync Welcome Screen & System Accounts (runs AFTER UserList & Override are updated!)
     try {
         if (Get-Command Copy-UserInternationalSettingsToSystem -ErrorAction SilentlyContinue) {
             Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true -ErrorAction SilentlyContinue | Out-Null
             Write-AppLog 'Da dong bo ngon ngu ra Welcome Screen va New User Accounts.' 'OK' $Sync
         }
         if (Test-Path 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Desktop') {
-            $prefSys = if ($meta.IsLip -and ($normTag -ine 'en-US')) { @($normTag, 'en-US') } else { @($normTag) }
-            Set-SafeRegistryValue 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Desktop' 'PreferredUILanguages' 'MultiString' ([string[]]$prefSys)
+            Set-SafeRegistryValue 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Desktop' 'PreferredUILanguages' 'MultiString' ([string[]]$prefArr)
+            Set-SafeRegistryValue 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Desktop' 'PreferredUILanguagesPending' 'MultiString' ([string[]]$prefArr)
         }
     } catch { }
 
@@ -1739,19 +1960,19 @@ function Apply-DisplayLanguageSettings {
     # 8) Manage Savio-LangLock Task
     Set-LangLockTask -TargetTag $normTag -HexId $hexId -IsLip $meta.IsLip -Enable $EnableLangLock -Sync $Sync
 
-    # 9) Final Layer Verification
-    $state = Get-SystemLanguageState
+    # 9) Final Layer Verification + Auto One-Shot Post-Reboot Finalizer if CBS is InstallPending
+    $state = Get-SystemLanguageState -Fast
     $firstTag = if ($state.UserLanguageList.Count -gt 0) { $state.UserLanguageList[0] } else { '' }
-    $tp = ($normTag -split '-')[0]
-    $fp = ($firstTag -split '-')[0]
-    $op = ($state.WinUIOverride -split '-')[0]
-    $sp = ($state.SystemPreferredUI -split '-')[0]
+    $okUser = Test-LanguageTagMatch -Actual $firstTag -Target $normTag
+    $okOvr  = Test-LanguageTagMatch -Actual $state.WinUIOverride -Target $normTag
+    $okSys  = (-not $state.SystemPreferredUI) -or (Test-LanguageTagMatch -Actual $state.SystemPreferredUI -Target $normTag)
 
     Write-AppLog "Xac nhan lop hien thi -> UserList[0]=$firstTag | Override=$($state.WinUIOverride) | SysPref=$($state.SystemPreferredUI) | InstallHex=$($state.NlsInstallLangHex) | DefaultHex=$($state.NlsDefaultHex)" 'INFO' $Sync
-    if ($fp -ieq $tp -and $op -ieq $tp -and ($sp -ieq $tp -or -not $sp)) {
-        Write-AppLog "HOAN TAT: Sau khi khoi dong lai may, Windows se hien thi bang $normTag." 'OK' $Sync
+    if ($okUser -and $okOvr -and $okSys) {
+        Write-AppLog "HOAN TAT: Tat ca lop hien thi da khop. Sau khi khoi dong lai may, Windows se hien thi day du bang $normTag." 'OK' $Sync
     } else {
-        Write-AppLog 'CANH BAO: Mot so lop hien thi chua khop hoan toan. Hay khoi dong lai may va kiem tra trong Settings.' 'WARN' $Sync
+        Write-AppLog 'Mot so lop hien thi dang cho CBS hoan tat khi khoi dong lai -> dang tao tac vu tu dong hoan tat 1 lan sau reboot...' 'INFO' $Sync
+        Register-PostRebootFinalizeTask -TargetTag $normTag -HexId $hexId -IsLip $meta.IsLip -Sync $Sync
     }
 }
 
@@ -2351,7 +2572,7 @@ function Start-GuiApp {
         $sync.DiagError = $null
 
         $drs = [runspacefactory]::CreateRunspace()
-        $drs.ApartmentState = 'MTA'
+        $drs.ApartmentState = 'STA'
         $drs.Open()
         $dps = [powershell]::Create()
         $dps.Runspace = $drs
@@ -2529,7 +2750,7 @@ function Start-GuiApp {
         & $setUiBusy $true
 
         $rs = [runspacefactory]::CreateRunspace()
-        $rs.ApartmentState = 'MTA'
+        $rs.ApartmentState = 'STA'
         $rs.ThreadOptions = 'ReuseThread'
         $rs.Open()
         # Pass current script functions and variables into runspace cleanly
@@ -2546,6 +2767,8 @@ function Start-GuiApp {
 `$script:PauseBackupFile = '$($script:PauseBackupFile)'
 `$script:LangLockTaskName = '$($script:LangLockTaskName)'
 `$script:LangLockScript = '$($script:LangLockScript)'
+`$script:FinalizeTaskName = '$($script:FinalizeTaskName)'
+`$script:FinalizeScript = '$($script:FinalizeScript)'
 `$script:WcpSrcManifestGzipB64 = '$($script:WcpSrcManifestGzipB64)'
 `$script:LanguageCatalog = @(
     @{ Tag = 'vi-VN'; NameAscii = 'Tieng Viet'; NameUi = 'Ti\u1ebfng Vi\u1ec7t (Vi\u1ec7t Nam)'; HexId = '042a'; StoreId = '9P0W68X0XZPT'; IsLip = `$true; BaseMui = 'en-US' }
@@ -2580,6 +2803,7 @@ $($script:NativeCSharpCode)
             'Install-FromMicrosoftStore', 'Invoke-UupApiJson', 'Get-UupFileMap',
             'Install-FromUupDump', 'Ensure-TargetLanguageInstalled',
             'Set-SafeRegistryValue', 'Remove-ConflictingOemPackages', 'Set-LangLockTask',
+            'Test-LanguageTagMatch', 'Set-UserPreferredLanguageFirst', 'Register-PostRebootFinalizeTask',
             'Apply-DisplayLanguageSettings', 'Enable-KeyboardAndLangBar',
             'Invoke-LanguageChangeJob', 'Invoke-LocalPackageJob'
         )
