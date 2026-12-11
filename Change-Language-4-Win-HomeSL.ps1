@@ -789,12 +789,25 @@ function Get-WuStorePolicyWarnings {
 function Enter-WuUnpause {
     param([hashtable]$Sync = $null)
     $wuKey = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+    $auKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+    $wuPolKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
     $names = @(
         'PauseFeatureUpdatesStartTime', 'PauseFeatureUpdatesEndTime',
         'PauseQualityUpdatesStartTime', 'PauseQualityUpdatesEndTime',
         'PauseUpdatesStartTime', 'PauseUpdatesExpiryTime'
     )
-    $state = [ordered]@{ WasPaused = $false; Values = @{} }
+    $state = [ordered]@{
+        WasPaused       = $false
+        Values          = @{}
+        WuPolExisted    = (Test-Path -LiteralPath $wuPolKey)
+        AuKeyExisted    = (Test-Path -LiteralPath $auKey)
+        HadAUOptions    = $false
+        OldAUOptions    = $null
+        HadNoAutoUpdate = $false
+        OldNoAutoUpdate = $null
+        UsoWasRunning   = $false
+        AuShieldApplied = $false
+    }
     try {
         if (Test-Path -LiteralPath $wuKey) {
             $props = Get-ItemProperty -Path $wuKey -ErrorAction SilentlyContinue
@@ -815,6 +828,29 @@ function Enter-WuUnpause {
         }
     } catch { }
 
+    # Snapshot prior AU policy values so we can restore 100% cleanly (zero leftover "managed by organization" banner!)
+    try {
+        if ($state.AuKeyExisted) {
+            $auProps = Get-ItemProperty -Path $auKey -ErrorAction SilentlyContinue
+            if ($null -ne $auProps.PSObject.Properties['AUOptions']) {
+                $state.HadAUOptions = $true
+                $state.OldAUOptions = [int]$auProps.AUOptions
+            }
+            if ($null -ne $auProps.PSObject.Properties['NoAutoUpdate']) {
+                $state.HadNoAutoUpdate = $true
+                $state.OldNoAutoUpdate = [int]$auProps.NoAutoUpdate
+            }
+        }
+    } catch { }
+
+    # Snapshot UsoSvc (Update Orchestrator) state - stopping it during the brief WU language pull prevents background Cumulative Updates!
+    try {
+        $usoSvc = Get-Service -Name 'UsoSvc' -ErrorAction SilentlyContinue
+        if ($usoSvc -and $usoSvc.Status -eq 'Running') {
+            $state.UsoWasRunning = $true
+        }
+    } catch { }
+
     Initialize-SavioFolders
     ($state | ConvertTo-Json -Depth 4) | Set-Content -Path $script:PauseBackupFile -Encoding Ascii
 
@@ -823,8 +859,20 @@ function Enter-WuUnpause {
         Write-AppLog "[Policy] Phat hien chinh sach chan WU/Store: $pw" 'WARN' $Sync
     }
 
+    # Shield against automatic background Cumulative Update downloads (AUOptions=2 Notify-only + pause UsoSvc)
+    try {
+        if (-not (Test-Path -LiteralPath $auKey)) { New-Item -Path $auKey -Force | Out-Null }
+        Set-ItemProperty -Path $auKey -Name 'NoAutoUpdate' -Value 0 -Type DWord -Force
+        Set-ItemProperty -Path $auKey -Name 'AUOptions' -Value 2 -Type DWord -Force
+        $state.AuShieldApplied = $true
+        if ($state.UsoWasRunning) {
+            Stop-Service -Name 'UsoSvc' -Force -ErrorAction SilentlyContinue
+        }
+        Write-AppLog '[WU Shield] Da bat che do chi tai theo yeu cau (AUOptions=2 + tam dung UsoSvc) de chan Windows tu tai Cumulative Update.' 'INFO' $Sync
+    } catch { }
+
     if ($state.WasPaused) {
-        Write-AppLog 'Windows Update dang Pause - tam mo va khoi dong lai wuauserv de tai goi ngon ngu...' 'INFO' $Sync
+        Write-AppLog 'Windows Update dang Pause - tam mo ngan han de tai dung goi ngon ngu (se bat Pause lai ngay sau do)...' 'INFO' $Sync
         foreach ($n in $names) {
             Remove-ItemProperty -Path $wuKey -Name $n -ErrorAction SilentlyContinue
         }
@@ -850,6 +898,9 @@ function Enter-WuUnpause {
 function Exit-WuPauseRestore {
     param($BackupState, [hashtable]$Sync = $null)
     $wuKey = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+    $auKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+    $wuPolKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+
     if ($null -eq $BackupState -and (Test-Path -LiteralPath $script:PauseBackupFile)) {
         try {
             $raw = Get-Content -LiteralPath $script:PauseBackupFile -Raw | ConvertFrom-Json
@@ -857,18 +908,75 @@ function Exit-WuPauseRestore {
             if ($raw.Values) {
                 foreach ($p in $raw.Values.PSObject.Properties) { $vals[$p.Name] = [string]$p.Value }
             }
-            $BackupState = [ordered]@{ WasPaused = [bool]$raw.WasPaused; Values = $vals }
+            $BackupState = [ordered]@{
+                WasPaused       = [bool]$raw.WasPaused
+                Values          = $vals
+                WuPolExisted    = [bool]$raw.WuPolExisted
+                AuKeyExisted    = [bool]$raw.AuKeyExisted
+                HadAUOptions    = [bool]$raw.HadAUOptions
+                OldAUOptions    = $raw.OldAUOptions
+                HadNoAutoUpdate = [bool]$raw.HadNoAutoUpdate
+                OldNoAutoUpdate = $raw.OldNoAutoUpdate
+                UsoWasRunning   = [bool]$raw.UsoWasRunning
+                AuShieldApplied = [bool]$raw.AuShieldApplied
+            }
         } catch { }
     }
-    if ($BackupState -and $BackupState.WasPaused) {
-        try {
-            if (-not (Test-Path -LiteralPath $wuKey)) { New-Item -Path $wuKey -Force | Out-Null }
-            foreach ($kv in $BackupState.Values.GetEnumerator()) {
-                New-ItemProperty -Path $wuKey -Name $kv.Key -PropertyType String -Value $kv.Value -Force -ErrorAction SilentlyContinue | Out-Null
+
+    if ($BackupState) {
+        # 1) Restore Pause keys FIRST before restoring UsoSvc, and flush wuauserv so Pause takes effect immediately!
+        if ($BackupState.WasPaused) {
+            try {
+                if (-not (Test-Path -LiteralPath $wuKey)) { New-Item -Path $wuKey -Force | Out-Null }
+                foreach ($kv in $BackupState.Values.GetEnumerator()) {
+                    New-ItemProperty -Path $wuKey -Name $kv.Key -PropertyType String -Value $kv.Value -Force -ErrorAction SilentlyContinue | Out-Null
+                }
+                $wuSvc = Get-Service -Name 'wuauserv' -ErrorAction SilentlyContinue
+                if ($wuSvc -and $wuSvc.Status -eq 'Running') {
+                    Restart-Service -Name 'wuauserv' -Force -ErrorAction SilentlyContinue
+                }
+                Write-AppLog 'Da bat lai trang thai Pause Windows Update ngay lap tuc.' 'INFO' $Sync
+            } catch {
+                Write-AppLog "Khong khoi phuc duoc Pause Windows Update: $($_.Exception.Message)" 'WARN' $Sync
             }
-            Write-AppLog 'Da khoi phuc trang thai Pause Windows Update nhu ban dau.' 'INFO' $Sync
-        } catch {
-            Write-AppLog "Khong khoi phuc duoc Pause Windows Update: $($_.Exception.Message)" 'WARN' $Sync
+        }
+
+        # 2) Restore/remove temporary AU policy cleanly so zero Policy banner remains
+        if ($BackupState.AuShieldApplied) {
+            try {
+                if ($BackupState.HadAUOptions) {
+                    Set-ItemProperty -Path $auKey -Name 'AUOptions' -Value ([int]$BackupState.OldAUOptions) -Type DWord -Force -ErrorAction SilentlyContinue
+                } else {
+                    Remove-ItemProperty -Path $auKey -Name 'AUOptions' -ErrorAction SilentlyContinue
+                }
+                if ($BackupState.HadNoAutoUpdate) {
+                    Set-ItemProperty -Path $auKey -Name 'NoAutoUpdate' -Value ([int]$BackupState.OldNoAutoUpdate) -Type DWord -Force -ErrorAction SilentlyContinue
+                } else {
+                    Remove-ItemProperty -Path $auKey -Name 'NoAutoUpdate' -ErrorAction SilentlyContinue
+                }
+                if (-not $BackupState.AuKeyExisted -and (Test-Path -LiteralPath $auKey)) {
+                    $remAu = (Get-Item -LiteralPath $auKey -ErrorAction SilentlyContinue)
+                    if ($remAu -and $remAu.ValueCount -eq 0 -and $remAu.SubKeyCount -eq 0) {
+                        Remove-Item -LiteralPath $auKey -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                if (-not $BackupState.WuPolExisted -and (Test-Path -LiteralPath $wuPolKey)) {
+                    $remPol = (Get-Item -LiteralPath $wuPolKey -ErrorAction SilentlyContinue)
+                    if ($remPol -and $remPol.ValueCount -eq 0 -and $remPol.SubKeyCount -eq 0) {
+                        Remove-Item -LiteralPath $wuPolKey -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            } catch { }
+        }
+
+        # 3) Restore UsoSvc only if it was running before
+        if ($BackupState.UsoWasRunning) {
+            try {
+                $u = Get-Service -Name 'UsoSvc' -ErrorAction SilentlyContinue
+                if ($u -and $u.Status -ne 'Running' -and $u.StartType -ne 'Disabled') {
+                    Start-Service -Name 'UsoSvc' -ErrorAction SilentlyContinue
+                }
+            } catch { }
         }
     }
     Remove-Item -LiteralPath $script:PauseBackupFile -Force -ErrorAction SilentlyContinue
@@ -1277,80 +1385,92 @@ function Install-FromWindowsUpdate {
         [string]$Mode,
         [int]$InstallLangTimeoutSec = 180,
         [switch]$SkipDisplayInstall,
+        [bool]$ManageWuPause = $false,
         [hashtable]$Sync = $null
     )
     Write-AppLog "Thu tai va cai $Tag tu Windows Update..." 'INFO' $Sync
     Set-UiProgress -Sync $Sync -Status "Dang cai dat $Tag tu Windows Update..." -Style 'Marquee'
 
-    if ($Mode -eq 'Full' -or $Mode -eq 'Keyboard') {
-        # Batch Basic + missing CJK/Thai font capability in a single DISM CBS session when applicable
-        $capsToAdd = New-Object System.Collections.Generic.List[string]
-        if (-not (Test-BasicCapabilityInstalled -Tag $Tag)) {
-            $capsToAdd.Add("Language.Basic~~~$Tag~~~0.0.1.0")
+    $wuBackup = $null
+    try {
+        if ($ManageWuPause) {
+            $wuBackup = Enter-WuUnpause -Sync $Sync
         }
-        if ($Mode -eq 'Full') {
-            $fontCapMap = @{
-                'ko-kr' = 'Language.Fonts.Kore~~~und-KORE~0.0.1.0'
-                'ja-jp' = 'Language.Fonts.Jpan~~~und-JPAN~0.0.1.0'
-                'zh-cn' = 'Language.Fonts.Hans~~~und-HANS~0.0.1.0'
-                'zh-tw' = 'Language.Fonts.Hant~~~und-HANT~0.0.1.0'
-                'th-th' = 'Language.Fonts.Thai~~~und-THAI~0.0.1.0'
+
+        if ($Mode -eq 'Full' -or $Mode -eq 'Keyboard') {
+            # Batch Basic + missing CJK/Thai font capability in a single DISM CBS session when applicable
+            $capsToAdd = New-Object System.Collections.Generic.List[string]
+            if (-not (Test-BasicCapabilityInstalled -Tag $Tag)) {
+                $capsToAdd.Add("Language.Basic~~~$Tag~~~0.0.1.0")
             }
-            $fontCap = $fontCapMap[$Tag.ToLowerInvariant()]
-            if ($fontCap) {
+            if ($Mode -eq 'Full') {
+                $fontCapMap = @{
+                    'ko-kr' = 'Language.Fonts.Kore~~~und-KORE~0.0.1.0'
+                    'ja-jp' = 'Language.Fonts.Jpan~~~und-JPAN~0.0.1.0'
+                    'zh-cn' = 'Language.Fonts.Hans~~~und-HANS~0.0.1.0'
+                    'zh-tw' = 'Language.Fonts.Hant~~~und-HANT~0.0.1.0'
+                    'th-th' = 'Language.Fonts.Thai~~~und-THAI~0.0.1.0'
+                }
+                $fontCap = $fontCapMap[$Tag.ToLowerInvariant()]
+                if ($fontCap) {
+                    try {
+                        $fc = Get-WindowsCapability -Online -Name $fontCap -ErrorAction SilentlyContinue
+                        if ($fc -and $fc.State -eq 'NotPresent') { $capsToAdd.Add($fontCap) }
+                    } catch { }
+                }
+            }
+
+            if ($capsToAdd.Count -gt 1) {
                 try {
-                    $fc = Get-WindowsCapability -Online -Name $fontCap -ErrorAction SilentlyContinue
-                    if ($fc -and $fc.State -eq 'NotPresent') { $capsToAdd.Add($fontCap) }
-                } catch { }
+                    Write-AppLog "[DISM Batch] Dang nap gop $($capsToAdd.Count) capability ($($capsToAdd -join ', ')) trong 1 phien CBS..." 'INFO' $Sync
+                    $dismArgs = '/Online /Add-Capability ' + (($capsToAdd | ForEach-Object { "/CapabilityName:$_" }) -join ' ')
+                    $dr = Invoke-CapturedProcess -FilePath 'dism.exe' -Arguments $dismArgs -TimeoutMs 180000
+                    if ($dr.ExitCode -eq 0 -or $dr.ExitCode -eq 3010) {
+                        Write-AppLog "[DISM Batch] Da cai dat xong $($capsToAdd.Count) capability cho $Tag." 'OK' $Sync
+                    } else {
+                        Write-AppLog "[DISM Batch] Tra ve ma $($dr.ExitCode), thu cai le Language.Basic..." 'WARN' $Sync
+                        Add-WindowsCapability -Online -Name "Language.Basic~~~$Tag~~~0.0.1.0" -ErrorAction Stop | Out-Null
+                        Write-AppLog "Da cai dat Language.Basic ($Tag) qua Windows Update." 'OK' $Sync
+                    }
+                } catch {
+                    Write-AppLog "Cai dat capability ($Tag) khong thanh cong: $($_.Exception.Message)" 'WARN' $Sync
+                }
+            } elseif ($capsToAdd.Count -eq 1) {
+                try {
+                    Add-WindowsCapability -Online -Name $capsToAdd[0] -ErrorAction Stop | Out-Null
+                    Write-AppLog "Da cai dat $($capsToAdd[0]) qua Windows Update." 'OK' $Sync
+                } catch {
+                    Write-AppLog "Add-WindowsCapability ($Tag) khong thanh cong: $($_.Exception.Message)" 'WARN' $Sync
+                }
             }
         }
 
-        if ($capsToAdd.Count -gt 1) {
-            try {
-                Write-AppLog "[DISM Batch] Dang nap gop $($capsToAdd.Count) capability ($($capsToAdd -join ', ')) trong 1 phien CBS..." 'INFO' $Sync
-                $dismArgs = '/Online /Add-Capability ' + (($capsToAdd | ForEach-Object { "/CapabilityName:$_" }) -join ' ')
-                $dr = Invoke-CapturedProcess -FilePath 'dism.exe' -Arguments $dismArgs -TimeoutMs 180000
-                if ($dr.ExitCode -eq 0 -or $dr.ExitCode -eq 3010) {
-                    Write-AppLog "[DISM Batch] Da cai dat xong $($capsToAdd.Count) capability cho $Tag." 'OK' $Sync
-                } else {
-                    Write-AppLog "[DISM Batch] Tra ve ma $($dr.ExitCode), thu cai le Language.Basic..." 'WARN' $Sync
-                    Add-WindowsCapability -Online -Name "Language.Basic~~~$Tag~~~0.0.1.0" -ErrorAction Stop | Out-Null
-                    Write-AppLog "Da cai dat Language.Basic ($Tag) qua Windows Update." 'OK' $Sync
+        if (-not $SkipDisplayInstall -and ($Mode -eq 'Full' -or $Mode -eq 'Display')) {
+            if (Get-Command 'Install-Language' -ErrorAction SilentlyContinue) {
+                try {
+                    $timeoutMs = [Math]::Max(30, $InstallLangTimeoutSec) * 1000
+                    $psExe = Join-Path $PSHOME 'powershell.exe'
+                    if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+                    $ilCmd = "Install-Language -Language '$Tag' -ExcludeFeatures -ErrorAction Stop | Out-Null"
+                    $encIl = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($ilCmd))
+                    Write-AppLog "Dang goi Install-Language ($Tag -ExcludeFeatures, gioi han cho ${InstallLangTimeoutSec}s)..." 'INFO' $Sync
+                    $resIl = Invoke-CapturedProcess -FilePath $psExe -Arguments "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encIl" -TimeoutMs $timeoutMs
+                    if ($resIl.ExitCode -eq 0) {
+                        Write-AppLog "Install-Language ($Tag) hoan tat." 'OK' $Sync
+                    } else {
+                        $errDetail = if ($resIl.StdErr) { ($resIl.StdErr -split "`r?`n" | Select-Object -First 3) -join ' ' } else { "ExitCode=$($resIl.ExitCode)" }
+                        Write-AppLog "Install-Language ($Tag) khong thanh cong: $errDetail" 'WARN' $Sync
+                    }
+                } catch {
+                    Write-AppLog "Install-Language ($Tag) khong thanh cong / qua thoi gian cho: $($_.Exception.Message)" 'WARN' $Sync
                 }
-            } catch {
-                Write-AppLog "Cai dat capability ($Tag) khong thanh cong: $($_.Exception.Message)" 'WARN' $Sync
-            }
-        } elseif ($capsToAdd.Count -eq 1) {
-            try {
-                Add-WindowsCapability -Online -Name $capsToAdd[0] -ErrorAction Stop | Out-Null
-                Write-AppLog "Da cai dat $($capsToAdd[0]) qua Windows Update." 'OK' $Sync
-            } catch {
-                Write-AppLog "Add-WindowsCapability ($Tag) khong thanh cong: $($_.Exception.Message)" 'WARN' $Sync
+            } else {
+                Write-AppLog 'Windows nay khong co lenh Install-Language (Win 10 cu), chuyen sang kenh du phong.' 'WARN' $Sync
             }
         }
-    }
-
-    if (-not $SkipDisplayInstall -and ($Mode -eq 'Full' -or $Mode -eq 'Display')) {
-        if (Get-Command 'Install-Language' -ErrorAction SilentlyContinue) {
-            try {
-                $timeoutMs = [Math]::Max(30, $InstallLangTimeoutSec) * 1000
-                $psExe = Join-Path $PSHOME 'powershell.exe'
-                if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
-                $ilCmd = "Install-Language -Language '$Tag' -ExcludeFeatures -ErrorAction Stop | Out-Null"
-                $encIl = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($ilCmd))
-                Write-AppLog "Dang goi Install-Language ($Tag -ExcludeFeatures, gioi han cho ${InstallLangTimeoutSec}s)..." 'INFO' $Sync
-                $resIl = Invoke-CapturedProcess -FilePath $psExe -Arguments "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encIl" -TimeoutMs $timeoutMs
-                if ($resIl.ExitCode -eq 0) {
-                    Write-AppLog "Install-Language ($Tag) hoan tat." 'OK' $Sync
-                } else {
-                    $errDetail = if ($resIl.StdErr) { ($resIl.StdErr -split "`r?`n" | Select-Object -First 3) -join ' ' } else { "ExitCode=$($resIl.ExitCode)" }
-                    Write-AppLog "Install-Language ($Tag) khong thanh cong: $errDetail" 'WARN' $Sync
-                }
-            } catch {
-                Write-AppLog "Install-Language ($Tag) khong thanh cong / qua thoi gian cho: $($_.Exception.Message)" 'WARN' $Sync
-            }
-        } else {
-            Write-AppLog 'Windows nay khong co lenh Install-Language (Win 10 cu), chuyen sang kenh du phong.' 'WARN' $Sync
+    } finally {
+        if ($ManageWuPause) {
+            Exit-WuPauseRestore -BackupState $wuBackup -Sync $Sync
         }
     }
 }
@@ -1652,6 +1772,7 @@ function Ensure-TargetLanguageInstalled {
         [string]$Mode,
         [switch]$KeepCab,
         [switch]$PreferUupFast,
+        [bool]$ManageWuPause = $false,
         [hashtable]$Sync = $null
     )
     $meta = Resolve-LanguageMeta -Tag $Tag
@@ -1668,7 +1789,7 @@ function Ensure-TargetLanguageInstalled {
         if (-not (Test-FullMuiInstalled -Tag 'en-US')) {
             Write-AppLog "Ngon ngu $normTag la dang LIP, can goi goc en-US (Full MUI) truoc. Dang kiem tra & cai en-US..." 'WARN' $Sync
             $enTimeout = if ($isHomeSl) { 60 } else { 150 }
-            Install-FromWindowsUpdate -Tag 'en-US' -Mode 'Display' -InstallLangTimeoutSec $enTimeout -Sync $Sync
+            Install-FromWindowsUpdate -Tag 'en-US' -Mode 'Display' -InstallLangTimeoutSec $enTimeout -ManageWuPause $ManageWuPause -Sync $Sync
             if (-not (Test-FullMuiInstalled -Tag 'en-US')) {
                 $null = Install-FromUupDump -Tag 'en-US' -Mode 'Display' -KeepCab:$KeepCab -Sync $Sync
             }
@@ -1693,27 +1814,27 @@ function Ensure-TargetLanguageInstalled {
     }
 
     # Fast Path for Home Single Language Full-MUI (or explicit -PreferUupFast):
-    # Grab fast Language.Basic capability via WU (~1-5s), skip slow Install-Language stall, go straight to UUPDump + ESD->CAB!
+    # Grab fast Language.Basic capability via WU (~1-5s) ONLY if missing, skip slow Install-Language stall, go straight to UUPDump + ESD->CAB!
     if ($PreferUupFast -and $Mode -ne 'Keyboard') {
-        Write-AppLog "Che do uu tien nhanh UUPDump duoc bat cho $normTag (bo qua cho Install-Language tren Windows Update)." 'INFO' $Sync
-        if ($Mode -eq 'Full' -and -not (Test-BasicCapabilityInstalled -Tag $normTag)) {
-            Install-FromWindowsUpdate -Tag $normTag -Mode 'Full' -SkipDisplayInstall -Sync $Sync
-        }
+        Write-AppLog "Che do uu tien nhanh UUPDump duoc bat cho $normTag (khong bat Windows Update tai goi hien thi, tranh Cumulative Update)." 'INFO' $Sync
         $null = Install-FromUupDump -Tag $normTag -Mode $Mode -KeepCab:$KeepCab -Sync $Sync
+        if ($Mode -eq 'Full' -and -not (Test-BasicCapabilityInstalled -Tag $normTag)) {
+            Install-FromWindowsUpdate -Tag $normTag -Mode 'Full' -SkipDisplayInstall -ManageWuPause $ManageWuPause -Sync $Sync
+        }
         if (Test-DisplayPackInstalled -Tag $normTag) {
             return $true
         }
         Write-AppLog "UUPDump chua cai duoc $normTag - chuyen ve du phong Microsoft Store & Windows Update..." 'WARN' $Sync
         $null = Install-FromMicrosoftStore -Tag $normTag -Sync $Sync
         if (-not (Test-DisplayPackInstalled -Tag $normTag)) {
-            Install-FromWindowsUpdate -Tag $normTag -Mode $Mode -InstallLangTimeoutSec 90 -Sync $Sync
+            Install-FromWindowsUpdate -Tag $normTag -Mode $Mode -InstallLangTimeoutSec 90 -ManageWuPause $ManageWuPause -Sync $Sync
         }
         return (Test-DisplayPackInstalled -Tag $normTag)
     }
 
-    # Standard Tier 1: Windows Update (use shorter 60s timeout on Home SL Full-MUI where Install-Language frequently rejects CoreSingleLanguage)
+    # Standard Tier 1: Windows Update (WU unpause/shield is strictly scoped to this call and restored immediately after!)
     $wuTimeout = if ($isHomeSl -and (-not $meta.IsLip)) { 60 } else { 180 }
-    Install-FromWindowsUpdate -Tag $normTag -Mode $Mode -InstallLangTimeoutSec $wuTimeout -Sync $Sync
+    Install-FromWindowsUpdate -Tag $normTag -Mode $Mode -InstallLangTimeoutSec $wuTimeout -ManageWuPause $ManageWuPause -Sync $Sync
     if ($Mode -eq 'Keyboard' -and (Test-BasicCapabilityInstalled -Tag $normTag)) { return $true }
     if ($Mode -eq 'Display' -and (Test-DisplayPackInstalled -Tag $normTag)) { return $true }
     if ($Mode -eq 'Full' -and (Test-DisplayPackInstalled -Tag $normTag) -and (Test-BasicCapabilityInstalled -Tag $normTag)) { return $true }
@@ -2418,7 +2539,7 @@ function Apply-DisplayLanguageSettings {
         } catch { }
     }
 
-    # Trigger Microsoft Store UWP app language resource sync via MDM WMI Bridge (best-effort)
+    # Trigger Microsoft Store UWP app language resource sync via MDM WMI Bridge (best-effort; does NOT trigger OS Cumulative Updates)
     try {
         $dmmap = Get-CimInstance -Namespace 'root\cimv2\mdm\dmmap' -ClassName 'MDM_EnterpriseModernAppManagement_AppManagement01' -OperationTimeoutSec 15 -ErrorAction SilentlyContinue
         if ($dmmap) {
@@ -2426,15 +2547,6 @@ function Apply-DisplayLanguageSettings {
             if ($null -ne $scanRes) {
                 Write-AppLog "[Store] Da kich hoat quet goi ngon ngu ung dung UWP (UpdateScanMethod ReturnValue=$($scanRes.ReturnValue))." 'INFO' $Sync
             }
-        }
-    } catch { }
-
-    # Non-blocking WU scan to pull LCU satellite resources if online
-    try {
-        $uso = Join-Path $env:SystemRoot 'System32\UsoClient.exe'
-        if (Test-Path -LiteralPath $uso) {
-            Start-Process -FilePath $uso -ArgumentList 'StartScan' -WindowStyle Hidden -ErrorAction SilentlyContinue
-            Write-AppLog '[WU] Da gui UsoClient StartScan de Windows Update bo sung goi ve tinh LCU (neu co mang).' 'INFO' $Sync
         }
     } catch { }
 
@@ -2514,17 +2626,12 @@ function Invoke-LanguageChangeJob {
     )
     $meta = Resolve-LanguageMeta -Tag $Tag
     $normTag = $meta.Tag
-    $wuBackup = $null
     try {
         Initialize-SavioFolders
         Write-AppLog "=== BAT DAU TIEN TRINH: $normTag | Che do: $Mode ===" 'INFO' $Sync
         $null = Save-LanguageSnapshot -TargetTag $normTag -Sync $Sync
 
-        if ($ManageWuPause) {
-            $wuBackup = Enter-WuUnpause -Sync $Sync
-        }
-
-        $pkgOk = Ensure-TargetLanguageInstalled -Tag $normTag -Mode $Mode -KeepCab:$KeepCab -PreferUupFast:$PreferUupFast -Sync $Sync
+        $pkgOk = Ensure-TargetLanguageInstalled -Tag $normTag -Mode $Mode -KeepCab:$KeepCab -PreferUupFast:$PreferUupFast -ManageWuPause $ManageWuPause -Sync $Sync
         if (-not $pkgOk) {
             Write-AppLog "THAT BAI: Khong tai hoac xac nhan duoc goi ngon ngu $normTag. Tool DUNG lai va KHONG thay doi Registry de tranh loi giao dien." 'ERROR' $Sync
             if ($null -ne $Sync) { $Sync.Succeeded = $false; $Sync.NeedsReboot = $false }
@@ -2551,8 +2658,9 @@ function Invoke-LanguageChangeJob {
         if ($null -ne $Sync) { $Sync.Succeeded = $false; $Sync.NeedsReboot = $false }
         return $false
     } finally {
-        if ($ManageWuPause) {
-            Exit-WuPauseRestore -BackupState $wuBackup -Sync $Sync
+        # Safety net: restore WU Pause/AU policy if a backup file was left behind by an abrupt abort
+        if ($ManageWuPause -and (Test-Path -LiteralPath $script:PauseBackupFile)) {
+            Exit-WuPauseRestore -BackupState $null -Sync $Sync
         }
         $endPct = if ($null -ne $Sync -and $Sync.Succeeded) { 100 } else { 0 }
         Set-UiProgress -Sync $Sync -Percent $endPct -Style 'Continuous'
@@ -2612,24 +2720,753 @@ function Invoke-LocalPackageJob {
 }
 
 # ==============================================================================
-# 9. MODERN WINFORMS GUI (Non-Blocking Background Runspace)
+# 9. MODERN WINFORMS GUI (Vector Flags + Rainbow ProgressBar + Async Runspace)
 # ==============================================================================
+$script:UiCSharpCode = @'
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+
+namespace Savio.Ui
+{
+    public static class FlagRenderer
+    {
+        private static readonly Dictionary<string, Bitmap> Cache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+
+        private static GraphicsPath CreateRoundRect(float x, float y, float w, float h, float r)
+        {
+            GraphicsPath path = new GraphicsPath();
+            float d = r * 2f;
+            if (d > w) d = w;
+            if (d > h) d = h;
+            if (d <= 0.1f)
+            {
+                path.AddRectangle(new RectangleF(x, y, w, h));
+                return path;
+            }
+            path.AddArc(x, y, d, d, 180, 90);
+            path.AddArc(x + w - d, y, d, d, 270, 90);
+            path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+            path.AddArc(x, y + h - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        private static void DrawStar(Graphics g, Brush brush, float cx, float cy, float outerR, float innerR, float startDeg)
+        {
+            PointF[] pts = new PointF[10];
+            for (int i = 0; i < 10; i++)
+            {
+                double ang = (startDeg + i * 36.0) * Math.PI / 180.0;
+                float rad = (i % 2 == 0) ? outerR : innerR;
+                pts[i] = new PointF(cx + (float)(Math.Cos(ang) * rad), cy + (float)(Math.Sin(ang) * rad));
+            }
+            g.FillPolygon(brush, pts);
+        }
+
+        private static string NormalizeCode(string langTag)
+        {
+            if (string.IsNullOrEmpty(langTag)) return "globe";
+            string t = langTag.Trim().ToLowerInvariant().Replace('_', '-');
+            if (t == "vi" || t.StartsWith("vi-")) return "vi-vn";
+            if (t == "en-gb" || t == "en-au" || t == "en-nz") return "en-gb";
+            if (t == "en" || t.StartsWith("en-")) return "en-us";
+            if (t == "ja" || t.StartsWith("ja-")) return "ja-jp";
+            if (t == "ko" || t.StartsWith("ko-")) return "ko-kr";
+            if (t == "zh-tw" || t == "zh-hk" || t == "zh-hant") return "zh-tw";
+            if (t == "zh" || t.StartsWith("zh-")) return "zh-cn";
+            if (t == "th" || t.StartsWith("th-")) return "th-th";
+            if (t == "fr" || t.StartsWith("fr-")) return "fr-fr";
+            if (t == "de" || t.StartsWith("de-")) return "de-de";
+            if (t == "ru" || t.StartsWith("ru-")) return "ru-ru";
+            if (t == "es" || t.StartsWith("es-")) return "es-es";
+            if (t == "pt" || t.StartsWith("pt-")) return "pt-br";
+            if (t == "it" || t.StartsWith("it-")) return "it-it";
+            if (t == "id" || t.StartsWith("id-")) return "id-id";
+            if (t == "hi" || t.StartsWith("hi-")) return "hi-in";
+            return "globe";
+        }
+
+        public static Bitmap GetFlag(string langTag, int width, int height)
+        {
+            string code = NormalizeCode(langTag);
+            string key = code + "_" + width + "x" + height;
+            Bitmap cached;
+            if (Cache.TryGetValue(key, out cached) && cached != null)
+            {
+                return cached;
+            }
+
+            Bitmap bmp = new Bitmap(width, height);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.Clear(Color.Transparent);
+
+                float w = width - 1f;
+                float h = height - 1f;
+                float r = Math.Max(2f, Math.Min(width, height) * 0.16f);
+
+                using (GraphicsPath clip = CreateRoundRect(0.5f, 0.5f, w, h, r))
+                {
+                    g.SetClip(clip);
+                    DrawFlagContent(g, code, width, height);
+                    g.ResetClip();
+                    using (Pen border = new Pen(Color.FromArgb(70, 100, 116, 139), 1f))
+                    {
+                        g.DrawPath(border, clip);
+                    }
+                }
+            }
+
+            Cache[key] = bmp;
+            return bmp;
+        }
+
+        private static void DrawFlagContent(Graphics g, string code, float w, float h)
+        {
+            if (code == "vi-vn")
+            {
+                using (Brush red = new SolidBrush(Color.FromArgb(218, 37, 29)))
+                using (Brush yellow = new SolidBrush(Color.FromArgb(255, 255, 0)))
+                {
+                    g.FillRectangle(red, 0, 0, w, h);
+                    float outerR = h * 0.31f;
+                    DrawStar(g, yellow, w * 0.5f, h * 0.52f, outerR, outerR * 0.39f, -90f);
+                }
+                return;
+            }
+            if (code == "en-us")
+            {
+                using (Brush white = new SolidBrush(Color.White))
+                using (Brush red = new SolidBrush(Color.FromArgb(178, 34, 52)))
+                using (Brush blue = new SolidBrush(Color.FromArgb(60, 59, 110)))
+                {
+                    g.FillRectangle(white, 0, 0, w, h);
+                    float sh = h / 13f;
+                    for (int i = 0; i < 13; i += 2)
+                    {
+                        g.FillRectangle(red, 0, i * sh, w, sh + 0.4f);
+                    }
+                    float cw = w * 0.44f;
+                    float ch = sh * 7f;
+                    g.FillRectangle(blue, 0, 0, cw, ch);
+                    float dot = Math.Max(1.2f, h * 0.08f);
+                    for (int row = 0; row < 3; row++)
+                    {
+                        for (int col = 0; col < 4; col++)
+                        {
+                            float sx = (col + 0.65f) * (cw / 4.4f);
+                            float sy = (row + 0.65f) * (ch / 3.4f);
+                            g.FillEllipse(white, sx - dot * 0.5f, sy - dot * 0.5f, dot, dot);
+                        }
+                    }
+                }
+                return;
+            }
+            if (code == "en-gb")
+            {
+                using (Brush blue = new SolidBrush(Color.FromArgb(1, 33, 105)))
+                using (Pen pw = new Pen(Color.White, Math.Max(2.2f, h * 0.22f)))
+                using (Pen pr = new Pen(Color.FromArgb(200, 16, 46), Math.Max(1.2f, h * 0.11f)))
+                using (Brush white = new SolidBrush(Color.White))
+                using (Brush red = new SolidBrush(Color.FromArgb(200, 16, 46)))
+                {
+                    g.FillRectangle(blue, 0, 0, w, h);
+                    g.DrawLine(pw, 0, 0, w, h);
+                    g.DrawLine(pw, w, 0, 0, h);
+                    g.DrawLine(pr, 0, 0, w, h);
+                    g.DrawLine(pr, w, 0, 0, h);
+                    g.FillRectangle(white, 0, h * 0.34f, w, h * 0.32f);
+                    g.FillRectangle(white, w * 0.38f, 0, w * 0.24f, h);
+                    g.FillRectangle(red, 0, h * 0.40f, w, h * 0.20f);
+                    g.FillRectangle(red, w * 0.43f, 0, w * 0.14f, h);
+                }
+                return;
+            }
+            if (code == "ja-jp")
+            {
+                using (Brush white = new SolidBrush(Color.White))
+                using (Brush red = new SolidBrush(Color.FromArgb(188, 0, 45)))
+                {
+                    g.FillRectangle(white, 0, 0, w, h);
+                    float d = h * 0.58f;
+                    g.FillEllipse(red, (w - d) * 0.5f, (h - d) * 0.5f, d, d);
+                }
+                return;
+            }
+            if (code == "ko-kr")
+            {
+                using (Brush white = new SolidBrush(Color.White))
+                using (Brush red = new SolidBrush(Color.FromArgb(205, 46, 58)))
+                using (Brush blue = new SolidBrush(Color.FromArgb(0, 71, 160)))
+                using (Pen blk = new Pen(Color.FromArgb(24, 24, 27), Math.Max(1.1f, h * 0.07f)))
+                {
+                    g.FillRectangle(white, 0, 0, w, h);
+                    float r = h * 0.27f;
+                    float cx = w * 0.5f;
+                    float cy = h * 0.5f;
+                    g.FillPie(red, cx - r, cy - r, r * 2f, r * 2f, 180f, 180f);
+                    g.FillPie(blue, cx - r, cy - r, r * 2f, r * 2f, 0f, 180f);
+                    g.FillEllipse(red, cx - r, cy - r * 0.5f, r, r);
+                    g.FillEllipse(blue, cx, cy - r * 0.5f, r, r);
+                    // Four corner trigram accents
+                    g.DrawLine(blk, w * 0.14f, h * 0.32f, w * 0.25f, h * 0.16f);
+                    g.DrawLine(blk, w * 0.75f, h * 0.16f, w * 0.86f, h * 0.32f);
+                    g.DrawLine(blk, w * 0.14f, h * 0.68f, w * 0.25f, h * 0.84f);
+                    g.DrawLine(blk, w * 0.75f, h * 0.84f, w * 0.86f, h * 0.68f);
+                }
+                return;
+            }
+            if (code == "zh-cn")
+            {
+                using (Brush red = new SolidBrush(Color.FromArgb(222, 41, 16)))
+                using (Brush yellow = new SolidBrush(Color.FromArgb(255, 222, 0)))
+                {
+                    g.FillRectangle(red, 0, 0, w, h);
+                    float bigR = h * 0.20f;
+                    DrawStar(g, yellow, w * 0.20f, h * 0.28f, bigR, bigR * 0.40f, -90f);
+                    float smR = h * 0.075f;
+                    DrawStar(g, yellow, w * 0.36f, h * 0.14f, smR, smR * 0.40f, -90f);
+                    DrawStar(g, yellow, w * 0.42f, h * 0.26f, smR, smR * 0.40f, -90f);
+                    DrawStar(g, yellow, w * 0.42f, h * 0.40f, smR, smR * 0.40f, -90f);
+                    DrawStar(g, yellow, w * 0.36f, h * 0.52f, smR, smR * 0.40f, -90f);
+                }
+                return;
+            }
+            if (code == "zh-tw")
+            {
+                using (Brush red = new SolidBrush(Color.FromArgb(254, 0, 0)))
+                using (Brush blue = new SolidBrush(Color.FromArgb(0, 0, 149)))
+                using (Brush white = new SolidBrush(Color.White))
+                {
+                    g.FillRectangle(red, 0, 0, w, h);
+                    g.FillRectangle(blue, 0, 0, w * 0.5f, h * 0.52f);
+                    float r = h * 0.16f;
+                    g.FillEllipse(white, w * 0.25f - r, h * 0.26f - r, r * 2f, r * 2f);
+                }
+                return;
+            }
+            if (code == "th-th")
+            {
+                using (Brush red = new SolidBrush(Color.FromArgb(165, 25, 49)))
+                using (Brush white = new SolidBrush(Color.FromArgb(244, 245, 248)))
+                using (Brush blue = new SolidBrush(Color.FromArgb(45, 42, 74)))
+                {
+                    float u = h / 6f;
+                    g.FillRectangle(red, 0, 0, w, u + 0.5f);
+                    g.FillRectangle(white, 0, u, w, u + 0.5f);
+                    g.FillRectangle(blue, 0, u * 2f, w, u * 2f + 0.5f);
+                    g.FillRectangle(white, 0, u * 4f, w, u + 0.5f);
+                    g.FillRectangle(red, 0, u * 5f, w, u + 0.5f);
+                }
+                return;
+            }
+            if (code == "fr-fr")
+            {
+                using (Brush b = new SolidBrush(Color.FromArgb(0, 35, 149)))
+                using (Brush wh = new SolidBrush(Color.White))
+                using (Brush r = new SolidBrush(Color.FromArgb(237, 41, 57)))
+                {
+                    float u = w / 3f;
+                    g.FillRectangle(b, 0, 0, u + 0.5f, h);
+                    g.FillRectangle(wh, u, 0, u + 0.5f, h);
+                    g.FillRectangle(r, u * 2f, 0, u + 0.5f, h);
+                }
+                return;
+            }
+            if (code == "de-de")
+            {
+                using (Brush b1 = new SolidBrush(Color.FromArgb(18, 18, 18)))
+                using (Brush b2 = new SolidBrush(Color.FromArgb(221, 0, 0)))
+                using (Brush b3 = new SolidBrush(Color.FromArgb(255, 206, 0)))
+                {
+                    float u = h / 3f;
+                    g.FillRectangle(b1, 0, 0, w, u + 0.5f);
+                    g.FillRectangle(b2, 0, u, w, u + 0.5f);
+                    g.FillRectangle(b3, 0, u * 2f, w, u + 0.5f);
+                }
+                return;
+            }
+            if (code == "ru-ru")
+            {
+                using (Brush b1 = new SolidBrush(Color.White))
+                using (Brush b2 = new SolidBrush(Color.FromArgb(0, 57, 166)))
+                using (Brush b3 = new SolidBrush(Color.FromArgb(213, 43, 30)))
+                {
+                    float u = h / 3f;
+                    g.FillRectangle(b1, 0, 0, w, u + 0.5f);
+                    g.FillRectangle(b2, 0, u, w, u + 0.5f);
+                    g.FillRectangle(b3, 0, u * 2f, w, u + 0.5f);
+                }
+                return;
+            }
+            if (code == "es-es")
+            {
+                using (Brush red = new SolidBrush(Color.FromArgb(170, 21, 27)))
+                using (Brush gold = new SolidBrush(Color.FromArgb(241, 191, 0)))
+                {
+                    g.FillRectangle(red, 0, 0, w, h * 0.25f + 0.5f);
+                    g.FillRectangle(gold, 0, h * 0.25f, w, h * 0.50f + 0.5f);
+                    g.FillRectangle(red, 0, h * 0.75f, w, h * 0.25f + 0.5f);
+                    g.FillRectangle(red, w * 0.24f, h * 0.36f, w * 0.11f, h * 0.28f);
+                }
+                return;
+            }
+            if (code == "pt-br")
+            {
+                using (Brush green = new SolidBrush(Color.FromArgb(0, 156, 59)))
+                using (Brush yellow = new SolidBrush(Color.FromArgb(255, 223, 0)))
+                using (Brush blue = new SolidBrush(Color.FromArgb(0, 39, 118)))
+                using (Pen whitePen = new Pen(Color.White, Math.Max(1f, h * 0.06f)))
+                {
+                    g.FillRectangle(green, 0, 0, w, h);
+                    PointF[] diamond = new PointF[]
+                    {
+                        new PointF(w * 0.5f, h * 0.12f),
+                        new PointF(w * 0.88f, h * 0.5f),
+                        new PointF(w * 0.5f, h * 0.88f),
+                        new PointF(w * 0.12f, h * 0.5f)
+                    };
+                    g.FillPolygon(yellow, diamond);
+                    float d = h * 0.42f;
+                    g.FillEllipse(blue, (w - d) * 0.5f, (h - d) * 0.5f, d, d);
+                    g.DrawLine(whitePen, w * 0.38f, h * 0.46f, w * 0.62f, h * 0.54f);
+                }
+                return;
+            }
+            if (code == "it-it")
+            {
+                using (Brush g1 = new SolidBrush(Color.FromArgb(0, 146, 70)))
+                using (Brush wh = new SolidBrush(Color.White))
+                using (Brush r = new SolidBrush(Color.FromArgb(206, 43, 55)))
+                {
+                    float u = w / 3f;
+                    g.FillRectangle(g1, 0, 0, u + 0.5f, h);
+                    g.FillRectangle(wh, u, 0, u + 0.5f, h);
+                    g.FillRectangle(r, u * 2f, 0, u + 0.5f, h);
+                }
+                return;
+            }
+            if (code == "id-id")
+            {
+                using (Brush red = new SolidBrush(Color.FromArgb(206, 17, 38)))
+                using (Brush white = new SolidBrush(Color.White))
+                {
+                    g.FillRectangle(red, 0, 0, w, h * 0.5f + 0.5f);
+                    g.FillRectangle(white, 0, h * 0.5f, w, h * 0.5f + 0.5f);
+                }
+                return;
+            }
+            if (code == "hi-in")
+            {
+                using (Brush b1 = new SolidBrush(Color.FromArgb(255, 153, 51)))
+                using (Brush b2 = new SolidBrush(Color.White))
+                using (Brush b3 = new SolidBrush(Color.FromArgb(19, 136, 8)))
+                using (Pen nav = new Pen(Color.FromArgb(0, 0, 128), Math.Max(1f, h * 0.06f)))
+                {
+                    float u = h / 3f;
+                    g.FillRectangle(b1, 0, 0, w, u + 0.5f);
+                    g.FillRectangle(b2, 0, u, w, u + 0.5f);
+                    g.FillRectangle(b3, 0, u * 2f, w, u + 0.5f);
+                    float d = u * 0.72f;
+                    g.DrawEllipse(nav, (w - d) * 0.5f, (h - d) * 0.5f, d, d);
+                }
+                return;
+            }
+            // Fallback: Crisp blue globe icon for custom BCP-47 tags
+            using (Brush bg = new SolidBrush(Color.FromArgb(37, 99, 235)))
+            using (Pen wp = new Pen(Color.FromArgb(220, 255, 255, 255), 1.1f))
+            {
+                g.FillRectangle(bg, 0, 0, w, h);
+                float d = Math.Min(w, h) * 0.72f;
+                float gx = (w - d) * 0.5f;
+                float gy = (h - d) * 0.5f;
+                g.DrawEllipse(wp, gx, gy, d, d);
+                g.DrawEllipse(wp, gx + d * 0.22f, gy, d * 0.56f, d);
+                g.DrawLine(wp, gx, gy + d * 0.5f, gx + d, gy + d * 0.5f);
+            }
+        }
+    }
+
+    public class RainbowProgressBar : Control
+    {
+        private int _value = 0;
+        private bool _isMarquee = false;
+        private bool _isError = false;
+        private float _phase = 0f;
+
+        public RainbowProgressBar()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            this.Height = 20;
+            this.BackColor = Color.White;
+        }
+
+        public int Value
+        {
+            get { return _value; }
+            set
+            {
+                int clamped = Math.Max(0, Math.Min(100, value));
+                if (_value != clamped)
+                {
+                    _value = clamped;
+                    Invalidate();
+                }
+            }
+        }
+
+        public bool IsMarquee
+        {
+            get { return _isMarquee; }
+            set
+            {
+                if (_isMarquee != value)
+                {
+                    _isMarquee = value;
+                    Invalidate();
+                }
+            }
+        }
+
+        public bool IsError
+        {
+            get { return _isError; }
+            set
+            {
+                if (_isError != value)
+                {
+                    _isError = value;
+                    Invalidate();
+                }
+            }
+        }
+
+        public void StepAnimation()
+        {
+            _phase += 0.028f;
+            if (_phase >= 1f) _phase -= 1f;
+            Invalidate();
+        }
+
+        private static GraphicsPath CreatePill(float x, float y, float w, float h)
+        {
+            GraphicsPath path = new GraphicsPath();
+            if (w <= 0.5f || h <= 0.5f) return path;
+            float d = Math.Min(h, w);
+            path.AddArc(x, y, d, d, 180, 90);
+            path.AddArc(x + w - d, y, d, d, 270, 90);
+            path.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+            path.AddArc(x, y + h - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
+        private static ColorBlend CreateRainbowBlend()
+        {
+            ColorBlend cb = new ColorBlend();
+            cb.Positions = new float[] { 0.00f, 0.16f, 0.33f, 0.50f, 0.67f, 0.84f, 1.00f };
+            cb.Colors = new Color[]
+            {
+                Color.FromArgb(99, 102, 241),   // Indigo
+                Color.FromArgb(59, 130, 246),   // Blue
+                Color.FromArgb(6, 182, 212),    // Cyan
+                Color.FromArgb(16, 185, 129),   // Emerald
+                Color.FromArgb(250, 204, 21),   // Yellow
+                Color.FromArgb(249, 115, 22),   // Orange
+                Color.FromArgb(236, 72, 153)    // Pink
+            };
+            return cb;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(this.Parent != null ? this.Parent.BackColor : Color.White);
+
+            float w = this.Width - 2f;
+            float h = this.Height - 2f;
+            if (w < 8f || h < 6f) return;
+
+            using (GraphicsPath track = CreatePill(1f, 1f, w, h))
+            {
+                using (Brush trackBg = new SolidBrush(Color.FromArgb(226, 232, 240)))
+                {
+                    g.FillPath(trackBg, track);
+                }
+
+                g.SetClip(track);
+
+                float shiftX = _phase * w;
+                if (_isError)
+                {
+                    using (LinearGradientBrush errBrush = new LinearGradientBrush(new RectangleF(1f, 1f, w, h), Color.FromArgb(244, 63, 94), Color.FromArgb(225, 29, 72), LinearGradientMode.Horizontal))
+                    using (GraphicsPath fill = CreatePill(1f, 1f, Math.Max(h, w * 0.22f), h))
+                    {
+                        g.FillPath(errBrush, fill);
+                    }
+                }
+                else if (_isMarquee)
+                {
+                    float segW = Math.Max(h * 2.4f, w * 0.44f);
+                    float startX = (_phase * (w + segW)) - segW;
+                    using (LinearGradientBrush rb = new LinearGradientBrush(new PointF(startX, 0f), new PointF(startX + segW, 0f), Color.Blue, Color.Magenta))
+                    {
+                        rb.InterpolationColors = CreateRainbowBlend();
+                        using (GraphicsPath seg = CreatePill(startX, 1f, segW, h))
+                        {
+                            g.FillPath(rb, seg);
+                        }
+                    }
+                    // Subtle glossy sheen
+                    using (Brush sheen = new SolidBrush(Color.FromArgb(55, 255, 255, 255)))
+                    {
+                        g.FillRectangle(sheen, 1f, 1f, w, h * 0.42f);
+                    }
+                }
+                else if (_value > 0)
+                {
+                    float fillW = Math.Max(h, (w * _value) / 100f);
+                    using (LinearGradientBrush rb = new LinearGradientBrush(new PointF(-shiftX, 0f), new PointF(w - shiftX, 0f), Color.Blue, Color.Magenta))
+                    {
+                        rb.InterpolationColors = CreateRainbowBlend();
+                        rb.WrapMode = WrapMode.TileFlipX;
+                        using (GraphicsPath fill = CreatePill(1f, 1f, fillW, h))
+                        {
+                            g.FillPath(rb, fill);
+                        }
+                    }
+                    using (Brush sheen = new SolidBrush(Color.FromArgb(55, 255, 255, 255)))
+                    {
+                        g.FillRectangle(sheen, 1f, 1f, fillW, h * 0.42f);
+                    }
+                }
+
+                g.ResetClip();
+
+                using (Pen border = new Pen(Color.FromArgb(203, 213, 225), 1f))
+                {
+                    g.DrawPath(border, track);
+                }
+
+                // Crisp percentage readout in determinate mode
+                if (!_isMarquee && !_isError && _value > 0)
+                {
+                    string pctTxt = _value.ToString() + "%";
+                    using (Font f = new Font("Segoe UI", 8.2f, FontStyle.Bold))
+                    {
+                        SizeF sz = g.MeasureString(pctTxt, f);
+                        float tx = (this.Width - sz.Width) * 0.5f;
+                        float ty = (this.Height - sz.Height) * 0.5f;
+                        using (Brush shadow = new SolidBrush(Color.FromArgb(140, 15, 23, 42)))
+                        using (Brush fg = new SolidBrush(Color.White))
+                        {
+                            if (_value >= 52)
+                            {
+                                g.DrawString(pctTxt, f, shadow, tx + 0.8f, ty + 0.8f);
+                                g.DrawString(pctTxt, f, fg, tx, ty);
+                            }
+                            else
+                            {
+                                using (Brush dark = new SolidBrush(Color.FromArgb(51, 65, 85)))
+                                {
+                                    g.DrawString(pctTxt, f, dark, tx, ty);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public class FlagBannerControl : Control
+    {
+        public string SourceTag = "en-US";
+        public string SourceCaption = "Current";
+        public string TargetTag = "vi-VN";
+        public string TargetTitle = "vi-VN";
+        public string TargetSubtitle = "";
+        public bool IsActive = false;
+        private int _tick = 0;
+
+        public FlagBannerControl()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            this.Height = 52;
+            this.BackColor = Color.White;
+        }
+
+        public void StepAnimation()
+        {
+            _tick = (_tick + 1) % 12;
+            Invalidate();
+        }
+
+        private static GraphicsPath RoundBox(float x, float y, float w, float h, float r)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = r * 2f;
+            p.AddArc(x, y, d, d, 180, 90);
+            p.AddArc(x + w - d, y, d, d, 270, 90);
+            p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+            p.AddArc(x, y + h - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            g.Clear(this.Parent != null ? this.Parent.BackColor : Color.White);
+
+            float w = this.Width - 2f;
+            float h = this.Height - 2f;
+            if (w < 200f || h < 34f) return;
+
+            // Soft pastel rounded backdrop (inspired by modern conversion card)
+            using (GraphicsPath bgPath = RoundBox(1f, 1f, w, h, 10f))
+            using (LinearGradientBrush bgBrush = new LinearGradientBrush(new RectangleF(1f, 1f, w, h), Color.FromArgb(248, 250, 252), Color.FromArgb(239, 246, 255), LinearGradientMode.Horizontal))
+            using (Pen borderPen = new Pen(Color.FromArgb(219, 234, 254), 1f))
+            {
+                g.FillPath(bgBrush, bgPath);
+                g.DrawPath(borderPen, bgPath);
+            }
+
+            // Left pill: Current OS Language
+            float pillH = h - 8f;
+            float pillY = 5f;
+            float leftW = Math.Min(210f, w * 0.30f);
+            float rightW = Math.Min(360f, w * 0.46f);
+            float leftX = 8f;
+            float rightX = w - rightW - 6f;
+
+            using (GraphicsPath lp = RoundBox(leftX, pillY, leftW, pillH, 8f))
+            using (Brush wb = new SolidBrush(Color.White))
+            using (Pen bp = new Pen(Color.FromArgb(226, 232, 240), 1f))
+            {
+                g.FillPath(wb, lp);
+                g.DrawPath(bp, lp);
+            }
+            Bitmap srcFlag = FlagRenderer.GetFlag(SourceTag, 32, 21);
+            g.DrawImage(srcFlag, leftX + 10f, pillY + (pillH - 21f) * 0.5f, 32f, 21f);
+            using (Font fTag = new Font("Segoe UI", 9.2f, FontStyle.Bold))
+            using (Font fSub = new Font("Segoe UI", 7.8f, FontStyle.Regular))
+            using (Brush dark = new SolidBrush(Color.FromArgb(30, 41, 59)))
+            using (Brush muted = new SolidBrush(Color.FromArgb(100, 116, 139)))
+            {
+                g.DrawString(string.IsNullOrEmpty(SourceTag) ? "en-US" : SourceTag, fTag, dark, leftX + 49f, pillY + 2f);
+                g.DrawString(SourceCaption, fSub, muted, leftX + 49f, pillY + 18f);
+            }
+
+            // Right pill: Selected Target Language
+            using (GraphicsPath rp = RoundBox(rightX, pillY, rightW, pillH, 8f))
+            using (Brush wb = new SolidBrush(Color.White))
+            using (Pen bp = new Pen(Color.FromArgb(147, 197, 253), 1.2f))
+            {
+                g.FillPath(wb, rp);
+                g.DrawPath(bp, rp);
+            }
+            Bitmap dstFlag = FlagRenderer.GetFlag(TargetTag, 32, 21);
+            g.DrawImage(dstFlag, rightX + 10f, pillY + (pillH - 21f) * 0.5f, 32f, 21f);
+            using (Font fTag = new Font("Segoe UI", 9.2f, FontStyle.Bold))
+            using (Font fSub = new Font("Segoe UI", 7.8f, FontStyle.Regular))
+            using (Brush accent = new SolidBrush(Color.FromArgb(0, 103, 192)))
+            using (Brush muted = new SolidBrush(Color.FromArgb(71, 85, 105)))
+            {
+                StringFormat sf = new StringFormat();
+                sf.Trimming = StringTrimming.EllipsisCharacter;
+                sf.FormatFlags = StringFormatFlags.NoWrap;
+                RectangleF rTop = new RectangleF(rightX + 49f, pillY + 2f, rightW - 56f, 17f);
+                RectangleF rBot = new RectangleF(rightX + 49f, pillY + 18f, rightW - 56f, 15f);
+                g.DrawString(TargetTitle, fTag, accent, rTop, sf);
+                g.DrawString(TargetSubtitle, fSub, muted, rBot, sf);
+            }
+
+            // Center rainbow flow line & chevrons
+            float midStart = leftX + leftW + 12f;
+            float midEnd = rightX - 12f;
+            float midY = 1f + h * 0.5f;
+            if (midEnd - midStart > 36f)
+            {
+                Color[] arrowColors = new Color[]
+                {
+                    Color.FromArgb(99, 102, 241),
+                    Color.FromArgb(6, 182, 212),
+                    Color.FromArgb(16, 185, 129),
+                    Color.FromArgb(249, 115, 22),
+                    Color.FromArgb(236, 72, 153)
+                };
+                using (LinearGradientBrush lineBrush = new LinearGradientBrush(new PointF(midStart, midY), new PointF(midEnd, midY), arrowColors[0], arrowColors[4]))
+                {
+                    ColorBlend cb = new ColorBlend();
+                    cb.Positions = new float[] { 0f, 0.25f, 0.5f, 0.75f, 1f };
+                    cb.Colors = arrowColors;
+                    lineBrush.InterpolationColors = cb;
+                    using (Pen linePen = new Pen(lineBrush, 2.4f))
+                    {
+                        linePen.StartCap = LineCap.Round;
+                        linePen.EndCap = LineCap.Round;
+                        g.DrawLine(linePen, midStart, midY, midEnd - 8f, midY);
+                    }
+                    PointF[] head = new PointF[]
+                    {
+                        new PointF(midEnd - 9f, midY - 5f),
+                        new PointF(midEnd, midY),
+                        new PointF(midEnd - 9f, midY + 5f)
+                    };
+                    g.FillPolygon(lineBrush, head);
+                }
+
+                // Animated pulse dots above the arrow while running
+                int dotCount = 4;
+                float span = (midEnd - midStart - 20f);
+                for (int i = 0; i < dotCount; i++)
+                {
+                    float dx = midStart + 8f + (span * i / (dotCount - 1f));
+                    int activeIdx = _tick / 3;
+                    int alpha = (IsActive && i == activeIdx) ? 240 : 95;
+                    using (Brush db = new SolidBrush(Color.FromArgb(alpha, arrowColors[i % arrowColors.Length])))
+                    {
+                        g.FillEllipse(db, dx - 2.5f, midY - 12f, 5f, 5f);
+                    }
+                }
+            }
+        }
+    }
+}
+'@
+
+function Ensure-UiModuleLoaded {
+    if (-not ('Savio.Ui.FlagRenderer' -as [type])) {
+        Add-Type -TypeDefinition $script:UiCSharpCode -ReferencedAssemblies @('System.Windows.Forms', 'System.Drawing') -ErrorAction Stop
+    }
+}
+
 function Start-GuiApp {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     [System.Windows.Forms.Application]::EnableVisualStyles()
+    Ensure-UiModuleLoaded
 
     $fontMain = New-Object System.Drawing.Font('Segoe UI', 9.5)
     $fontBold = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
-    $fontTitle = New-Object System.Drawing.Font('Segoe UI', 14, [System.Drawing.FontStyle]::Bold)
-    $fontSub = New-Object System.Drawing.Font('Segoe UI', 9)
+    $fontTitle = New-Object System.Drawing.Font('Segoe UI', 13, [System.Drawing.FontStyle]::Bold)
+    $fontSub = New-Object System.Drawing.Font('Segoe UI', 8.5)
     $fontMono = New-Object System.Drawing.Font('Consolas', 9)
 
     $form = New-Object System.Windows.Forms.Form
     $form.SuspendLayout()
     $form.Text = T 'Savio Language Changer - Windows 10/11 (Home Single Language Ready)'
-    $form.ClientSize = New-Object System.Drawing.Size(900, 740)
-    $form.MinimumSize = New-Object System.Drawing.Size(820, 680)
+    $form.ClientSize = New-Object System.Drawing.Size(920, 700)
+    $form.MinimumSize = New-Object System.Drawing.Size(830, 650)
     $form.StartPosition = 'CenterScreen'
     $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
     $form.BackColor = [System.Drawing.Color]::FromArgb(245, 247, 250)
@@ -2638,8 +3475,8 @@ function Start-GuiApp {
     # --- Header Banner ---
     $pnlHeader = New-Object System.Windows.Forms.Panel
     $pnlHeader.Dock = 'Top'
-    $pnlHeader.Height = 68
-    $pnlHeader.Padding = New-Object System.Windows.Forms.Padding(16, 10, 16, 8)
+    $pnlHeader.Height = 58
+    $pnlHeader.Padding = New-Object System.Windows.Forms.Padding(16, 7, 16, 6)
     $pnlHeader.BackColor = [System.Drawing.Color]::FromArgb(0, 103, 192)
 
     $lblTitle = New-Object System.Windows.Forms.Label
@@ -2661,19 +3498,19 @@ function Start-GuiApp {
     # --- Bottom Action Bar (FlowLayout Left + Right so buttons never clip!) ---
     $pnlBottom = New-Object System.Windows.Forms.Panel
     $pnlBottom.Dock = 'Bottom'
-    $pnlBottom.Height = 56
+    $pnlBottom.Height = 50
     $pnlBottom.BackColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
 
     $flowBottomLeft = New-Object System.Windows.Forms.FlowLayoutPanel
     $flowBottomLeft.Dock = 'Left'
     $flowBottomLeft.AutoSize = $true
     $flowBottomLeft.WrapContents = $false
-    $flowBottomLeft.Padding = New-Object System.Windows.Forms.Padding(12, 10, 0, 8)
+    $flowBottomLeft.Padding = New-Object System.Windows.Forms.Padding(12, 8, 0, 6)
 
     $btnStart = New-Object System.Windows.Forms.Button
     $btnStart.Text = T 'B\u1eaft \u0111\u1ea7u c\u00e0i \u0111\u1eb7t'
     $btnStart.Font = $fontBold
-    $btnStart.Size = New-Object System.Drawing.Size(146, 36)
+    $btnStart.Size = New-Object System.Drawing.Size(146, 34)
     $btnStart.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
     $btnStart.FlatStyle = 'Flat'
     $btnStart.BackColor = [System.Drawing.Color]::FromArgb(0, 103, 192)
@@ -2682,7 +3519,7 @@ function Start-GuiApp {
     $btnLocal = New-Object System.Windows.Forms.Button
     $btnLocal.Text = T 'C\u00e0i t\u1eeb file ESD/CAB...'
     $btnLocal.Font = $fontMain
-    $btnLocal.Size = New-Object System.Drawing.Size(158, 36)
+    $btnLocal.Size = New-Object System.Drawing.Size(158, 34)
     $btnLocal.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
     $btnLocal.FlatStyle = 'Flat'
     $btnLocal.BackColor = [System.Drawing.Color]::White
@@ -2690,7 +3527,7 @@ function Start-GuiApp {
     $btnSaveLog = New-Object System.Windows.Forms.Button
     $btnSaveLog.Text = T 'M\u1edf file Log'
     $btnSaveLog.Font = $fontMain
-    $btnSaveLog.Size = New-Object System.Drawing.Size(98, 36)
+    $btnSaveLog.Size = New-Object System.Drawing.Size(98, 34)
     $btnSaveLog.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
     $btnSaveLog.FlatStyle = 'Flat'
     $btnSaveLog.BackColor = [System.Drawing.Color]::White
@@ -2698,7 +3535,7 @@ function Start-GuiApp {
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = T 'H\u1ee7y'
     $btnCancel.Font = $fontMain
-    $btnCancel.Size = New-Object System.Drawing.Size(70, 36)
+    $btnCancel.Size = New-Object System.Drawing.Size(70, 34)
     $btnCancel.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 0)
     $btnCancel.FlatStyle = 'Flat'
     $btnCancel.BackColor = [System.Drawing.Color]::White
@@ -2710,12 +3547,12 @@ function Start-GuiApp {
     $flowBottomRight.Dock = 'Right'
     $flowBottomRight.AutoSize = $true
     $flowBottomRight.WrapContents = $false
-    $flowBottomRight.Padding = New-Object System.Windows.Forms.Padding(0, 10, 14, 8)
+    $flowBottomRight.Padding = New-Object System.Windows.Forms.Padding(0, 8, 14, 6)
 
     $btnSignOut = New-Object System.Windows.Forms.Button
     $btnSignOut.Text = T '\u0110\u0103ng xu\u1ea5t'
     $btnSignOut.Font = $fontMain
-    $btnSignOut.Size = New-Object System.Drawing.Size(102, 36)
+    $btnSignOut.Size = New-Object System.Drawing.Size(102, 34)
     $btnSignOut.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
     $btnSignOut.FlatStyle = 'Flat'
     $btnSignOut.BackColor = [System.Drawing.Color]::White
@@ -2723,7 +3560,7 @@ function Start-GuiApp {
     $btnReboot = New-Object System.Windows.Forms.Button
     $btnReboot.Text = T 'Kh\u1edfi \u0111\u1ed9ng l\u1ea1i'
     $btnReboot.Font = $fontBold
-    $btnReboot.Size = New-Object System.Drawing.Size(126, 36)
+    $btnReboot.Size = New-Object System.Drawing.Size(126, 34)
     $btnReboot.Margin = New-Object System.Windows.Forms.Padding(0)
     $btnReboot.FlatStyle = 'Flat'
     $btnReboot.BackColor = [System.Drawing.Color]::FromArgb(22, 163, 74)
@@ -2735,7 +3572,7 @@ function Start-GuiApp {
     # --- Main Content TableLayoutPanel (Auto-adjusting rows, zero clipping!) ---
     $tblBody = New-Object System.Windows.Forms.TableLayoutPanel
     $tblBody.Dock = 'Fill'
-    $tblBody.Padding = New-Object System.Windows.Forms.Padding(14, 10, 14, 10)
+    $tblBody.Padding = New-Object System.Windows.Forms.Padding(12, 8, 12, 8)
     $tblBody.ColumnCount = 1
     $tblBody.RowCount = 3
     [void]$tblBody.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
@@ -2793,15 +3630,15 @@ function Start-GuiApp {
     $btnRefresh = New-Object System.Windows.Forms.Button
     $btnRefresh.Text = T 'L\u00e0m m\u1edbi'
     $btnRefresh.Font = $fontMain
-    $btnRefresh.Size = New-Object System.Drawing.Size(112, 32)
-    $btnRefresh.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 6)
+    $btnRefresh.Size = New-Object System.Drawing.Size(112, 28)
+    $btnRefresh.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 4)
     $btnRefresh.FlatStyle = 'Flat'
     $btnRefresh.BackColor = [System.Drawing.Color]::FromArgb(241, 245, 249)
 
     $btnRemoveLock = New-Object System.Windows.Forms.Button
     $btnRemoveLock.Text = T 'G\u1ee1 LangLock'
     $btnRemoveLock.Font = $fontMain
-    $btnRemoveLock.Size = New-Object System.Drawing.Size(112, 32)
+    $btnRemoveLock.Size = New-Object System.Drawing.Size(112, 28)
     $btnRemoveLock.Margin = New-Object System.Windows.Forms.Padding(0)
     $btnRemoveLock.FlatStyle = 'Flat'
     $btnRemoveLock.BackColor = [System.Drawing.Color]::FromArgb(254, 242, 242)
@@ -2828,41 +3665,83 @@ function Start-GuiApp {
     $tblCfg.AutoSize = $true
     $tblCfg.AutoSizeMode = 'GrowAndShrink'
     $tblCfg.ColumnCount = 1
-    $tblCfg.RowCount = 6
+    $tblCfg.RowCount = 7
     [void]$tblCfg.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    for ($r = 0; $r -lt 6; $r++) {
+    for ($r = 0; $r -lt 7; $r++) {
         [void]$tblCfg.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
     }
 
-    # Row 0: Language selector + custom code
+    # Row 0: Visual Conversion Banner with National Flags (Current -> Target)
+    $flagBanner = New-Object Savio.Ui.FlagBannerControl
+    $flagBanner.Dock = 'Top'
+    $flagBanner.Height = 46
+    $flagBanner.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 5)
+    $flagBanner.SourceTag = 'en-US'
+    $flagBanner.SourceCaption = T 'Hi\u1ec7n t\u1ea1i'
+    $flagBanner.TargetTag = 'vi-VN'
+    $flagBanner.TargetTitle = T 'Ti\u1ebfng Vi\u1ec7t (Vi\u1ec7t Nam)'
+    $flagBanner.TargetSubtitle = 'vi-VN (LIP)'
+
+    # Row 1: Language selector (OwnerDraw with Flag icons) + custom code
     $tblLangRow = New-Object System.Windows.Forms.TableLayoutPanel
     $tblLangRow.Dock = 'Top'
     $tblLangRow.AutoSize = $true
     $tblLangRow.AutoSizeMode = 'GrowAndShrink'
     $tblLangRow.ColumnCount = 4
     $tblLangRow.RowCount = 1
-    $tblLangRow.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 6)
+    $tblLangRow.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 3)
     [void]$tblLangRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
-    [void]$tblLangRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 62)))
+    [void]$tblLangRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 64)))
     [void]$tblLangRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
-    [void]$tblLangRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 38)))
+    [void]$tblLangRow.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 36)))
 
     $lblLang = New-Object System.Windows.Forms.Label
     $lblLang.Text = T 'Ch\u1ecdn ng\u00f4n ng\u1eef \u0111\u00edch:'
     $lblLang.Font = $fontMain
     $lblLang.AutoSize = $true
     $lblLang.Anchor = 'Left'
-    $lblLang.Margin = New-Object System.Windows.Forms.Padding(0, 4, 8, 0)
+    $lblLang.Margin = New-Object System.Windows.Forms.Padding(0, 5, 8, 0)
 
     $cmbLang = New-Object System.Windows.Forms.ComboBox
     $cmbLang.Font = $fontMain
     $cmbLang.DropDownStyle = 'DropDownList'
+    $cmbLang.DrawMode = 'OwnerDrawFixed'
+    $cmbLang.ItemHeight = 24
+    $cmbLang.MaxDropDownItems = 12
     $cmbLang.Dock = 'Fill'
     $cmbLang.Margin = New-Object System.Windows.Forms.Padding(0, 0, 14, 0)
     foreach ($item in $script:LanguageCatalog) {
         $tagType = if ($item.IsLip) { 'LIP' } else { 'MUI' }
         [void]$cmbLang.Items.Add((T "$($item.NameUi) [$($item.Tag) - $tagType]"))
     }
+    $cmbLang.Add_DrawItem({
+        param($sender, $e)
+        $e.DrawBackground()
+        if ($e.Index -ge 0 -and $e.Index -lt $script:LanguageCatalog.Count) {
+            $itemObj = $script:LanguageCatalog[$e.Index]
+            $isSel = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0)
+            $bgColor = if ($isSel) { [System.Drawing.Color]::FromArgb(219, 234, 254) } else { [System.Drawing.Color]::White }
+            $fgColor = if ($isSel) { [System.Drawing.Color]::FromArgb(0, 82, 163) } else { [System.Drawing.Color]::FromArgb(30, 41, 59) }
+            $bgBrush = New-Object System.Drawing.SolidBrush($bgColor)
+            $fgBrush = New-Object System.Drawing.SolidBrush($fgColor)
+            try {
+                $e.Graphics.FillRectangle($bgBrush, $e.Bounds)
+                $flagBmp = [Savio.Ui.FlagRenderer]::GetFlag($itemObj.Tag, 24, 16)
+                $fy = $e.Bounds.Top + [int](($e.Bounds.Height - 16) / 2)
+                $e.Graphics.DrawImage($flagBmp, ($e.Bounds.Left + 6), $fy, 24, 16)
+                $txtRect = New-Object System.Drawing.RectangleF(($e.Bounds.Left + 36), ($e.Bounds.Top + 3), ($e.Bounds.Width - 40), ($e.Bounds.Height - 4))
+                $sf = New-Object System.Drawing.StringFormat
+                $sf.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+                $sf.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
+                $e.Graphics.DrawString([string]$sender.Items[$e.Index], $e.Font, $fgBrush, $txtRect, $sf)
+                $sf.Dispose()
+            } finally {
+                $bgBrush.Dispose()
+                $fgBrush.Dispose()
+            }
+        }
+        $e.DrawFocusRectangle()
+    })
     $cmbLang.SelectedIndex = 0
 
     $lblCustomTag = New-Object System.Windows.Forms.Label
@@ -2888,7 +3767,7 @@ function Start-GuiApp {
     $flowMode.AutoSize = $true
     $flowMode.AutoSizeMode = 'GrowAndShrink'
     $flowMode.WrapContents = $false
-    $flowMode.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 4)
+    $flowMode.Margin = New-Object System.Windows.Forms.Padding(0, 1, 0, 2)
 
     $lblMode = New-Object System.Windows.Forms.Label
     $lblMode.Text = T 'Ph\u01b0\u01a1ng th\u1ee9c c\u00e0i:'
@@ -2913,74 +3792,86 @@ function Start-GuiApp {
     $rbKey.Text = T 'Ch\u1ec9 B\u1ed9 g\u00f5 b\u00e0n ph\u00edm'
     $rbKey.Font = $fontMain
     $rbKey.AutoSize = $true
+    $rbKey.Margin = New-Object System.Windows.Forms.Padding(0)
 
     $flowMode.Controls.AddRange(@($lblMode, $rbFull, $rbDisplay, $rbKey))
 
-    # Row 2, 3, 4: Checkboxes
+    # Checkboxes
     $chkRemoveOem = New-Object System.Windows.Forms.CheckBox
     $chkRemoveOem.Text = T 'G\u1ee1 g\u00f3i ng\u00f4n ng\u1eef OEM xung \u0111\u1ed9t (ch\u1ec9 gi\u1eef en-US + ng\u00f4n ng\u1eef \u0111\u00edch - Fix m\u00e1y ASUS/MSI t\u1ef1 v\u1ec1 ti\u1ebfng Th\u00e1i)'
     $chkRemoveOem.Font = $fontMain
     $chkRemoveOem.AutoSize = $true
-    $chkRemoveOem.Margin = New-Object System.Windows.Forms.Padding(2, 2, 0, 3)
+    $chkRemoveOem.Margin = New-Object System.Windows.Forms.Padding(2, 1, 0, 1)
     $chkRemoveOem.Checked = $true
 
     $chkLangLock = New-Object System.Windows.Forms.CheckBox
     $chkLangLock.Text = T 'B\u1eadt t\u00e1c v\u1ee5 gi\u1eef ng\u00f4n ng\u1eef khi kh\u1edfi \u0111\u1ed9ng (Savio-LangLock - khuy\u00ean d\u00f9ng cho LIP tr\u00ean Home SL)'
     $chkLangLock.Font = $fontMain
     $chkLangLock.AutoSize = $true
-    $chkLangLock.Margin = New-Object System.Windows.Forms.Padding(2, 2, 0, 3)
+    $chkLangLock.Margin = New-Object System.Windows.Forms.Padding(2, 1, 0, 1)
     $chkLangLock.Checked = $true
 
-    $flowChkMid = New-Object System.Windows.Forms.FlowLayoutPanel
+    $flowChkMid = New-Object System.Windows.Forms.TableLayoutPanel
     $flowChkMid.Dock = 'Top'
     $flowChkMid.AutoSize = $true
     $flowChkMid.AutoSizeMode = 'GrowAndShrink'
-    $flowChkMid.WrapContents = $false
-    $flowChkMid.Margin = New-Object System.Windows.Forms.Padding(0, 1, 0, 2)
+    $flowChkMid.ColumnCount = 2
+    $flowChkMid.RowCount = 1
+    $flowChkMid.Margin = New-Object System.Windows.Forms.Padding(0, 1, 0, 1)
+    [void]$flowChkMid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 52)))
+    [void]$flowChkMid.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 48)))
 
     $chkViQwerty = New-Object System.Windows.Forms.CheckBox
     $chkViQwerty.Text = T 'Gi\u1eef b\u00e0n ph\u00edm EN-US QWERTY cho Ti\u1ebfng Vi\u1ec7t (d\u00f9ng UniKey)'
     $chkViQwerty.Font = $fontMain
     $chkViQwerty.AutoSize = $true
-    $chkViQwerty.Margin = New-Object System.Windows.Forms.Padding(2, 0, 22, 0)
+    $chkViQwerty.Margin = New-Object System.Windows.Forms.Padding(2, 0, 8, 0)
     $chkViQwerty.Checked = $true
 
     $chkPreferUup = New-Object System.Windows.Forms.CheckBox
     $chkPreferUup.Text = T '\u01afu ti\u00ean t\u1ea3i nhanh UUPDump tr\u00ean Home SL'
     $chkPreferUup.Font = $fontMain
     $chkPreferUup.AutoSize = $true
+    $chkPreferUup.Margin = New-Object System.Windows.Forms.Padding(0)
     $chkPreferUup.Checked = $false
 
-    $flowChkMid.Controls.AddRange(@($chkViQwerty, $chkPreferUup))
+    $flowChkMid.Controls.Add($chkViQwerty, 0, 0)
+    $flowChkMid.Controls.Add($chkPreferUup, 1, 0)
 
-    $flowChkBottom = New-Object System.Windows.Forms.FlowLayoutPanel
+    $flowChkBottom = New-Object System.Windows.Forms.TableLayoutPanel
     $flowChkBottom.Dock = 'Top'
     $flowChkBottom.AutoSize = $true
     $flowChkBottom.AutoSizeMode = 'GrowAndShrink'
-    $flowChkBottom.WrapContents = $false
+    $flowChkBottom.ColumnCount = 2
+    $flowChkBottom.RowCount = 1
     $flowChkBottom.Margin = New-Object System.Windows.Forms.Padding(0, 1, 0, 0)
+    [void]$flowChkBottom.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 52)))
+    [void]$flowChkBottom.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 48)))
 
     $chkWuPause = New-Object System.Windows.Forms.CheckBox
-    $chkWuPause.Text = T 'T\u1ea1m m\u1edf Windows Update n\u1ebfu \u0111ang Pause'
+    $chkWuPause.Text = T 'T\u1ea1m m\u1edf WU khi c\u1ea7n (ch\u1eb7n t\u1ef1 t\u1ea3i Cumulative Update)'
     $chkWuPause.Font = $fontMain
     $chkWuPause.AutoSize = $true
-    $chkWuPause.Margin = New-Object System.Windows.Forms.Padding(2, 0, 24, 0)
+    $chkWuPause.Margin = New-Object System.Windows.Forms.Padding(2, 0, 8, 0)
     $chkWuPause.Checked = $true
 
     $chkKeepCab = New-Object System.Windows.Forms.CheckBox
     $chkKeepCab.Text = T 'L\u01b0u b\u1ea3n sao file .CAB ra Desktop sau khi convert ESD'
     $chkKeepCab.Font = $fontMain
     $chkKeepCab.AutoSize = $true
+    $chkKeepCab.Margin = New-Object System.Windows.Forms.Padding(0)
     $chkKeepCab.Checked = $false
 
-    $flowChkBottom.Controls.AddRange(@($chkWuPause, $chkKeepCab))
+    $flowChkBottom.Controls.Add($chkWuPause, 0, 0)
+    $flowChkBottom.Controls.Add($chkKeepCab, 1, 0)
 
-    $tblCfg.Controls.Add($tblLangRow, 0, 0)
-    $tblCfg.Controls.Add($flowMode, 0, 1)
-    $tblCfg.Controls.Add($chkRemoveOem, 0, 2)
-    $tblCfg.Controls.Add($chkLangLock, 0, 3)
-    $tblCfg.Controls.Add($flowChkMid, 0, 4)
-    $tblCfg.Controls.Add($flowChkBottom, 0, 5)
+    $tblCfg.Controls.Add($flagBanner, 0, 0)
+    $tblCfg.Controls.Add($tblLangRow, 0, 1)
+    $tblCfg.Controls.Add($flowMode, 0, 2)
+    $tblCfg.Controls.Add($chkRemoveOem, 0, 3)
+    $tblCfg.Controls.Add($chkLangLock, 0, 4)
+    $tblCfg.Controls.Add($flowChkMid, 0, 5)
+    $tblCfg.Controls.Add($flowChkBottom, 0, 6)
     $grpConfig.Controls.Add($tblCfg)
 
     # Group 3: Progress & Log (use && so WinForms displays literal '&')
@@ -3008,11 +3899,13 @@ function Start-GuiApp {
     $lblStatus.AutoSize = $true
     $lblStatus.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 4)
 
-    $prgBar = New-Object System.Windows.Forms.ProgressBar
+    $prgBar = New-Object Savio.Ui.RainbowProgressBar
     $prgBar.Dock = 'Fill'
-    $prgBar.Height = 18
+    $prgBar.Height = 20
     $prgBar.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 6)
-    $prgBar.Style = 'Continuous'
+    $prgBar.Value = 0
+    $prgBar.IsMarquee = $false
+    $prgBar.IsError = $false
 
     $txtLog = New-Object System.Windows.Forms.TextBox
     $txtLog.Font = $fontMono
@@ -3075,6 +3968,11 @@ function Start-GuiApp {
         $lblSysInfo.Text = (T "OS: $($cvQuick.ProductName) ($slQuick) | Build $($cvQuick.CurrentBuildNumber).$($cvQuick.UBR) ($archQuick)`r`n") +
                            (T "NLS Install=$($nlsQuick.InstallLanguage) Default=$($nlsQuick.Default)`r`n") +
                            (T '\u0110ang qu\u00e9t c\u00e1c g\u00f3i ng\u00f4n ng\u1eef v\u00e0 t\u00e1c v\u1ee5 tr\u00ean m\u00e1y...')
+        $upQuick = (Get-ItemProperty -Path 'HKCU:\Control Panel\International\User Profile' -Name 'Languages' -ErrorAction SilentlyContinue).Languages
+        if ($upQuick -and @($upQuick).Count -gt 0) {
+            $flagBanner.SourceTag = [string]@($upQuick)[0]
+            $flagBanner.Invalidate()
+        }
     } catch { }
 
     $applyDiagState = {
@@ -3090,6 +3988,10 @@ function Start-GuiApp {
         $lblSysInfo.Text = (T "OS: $($st.ProductName) ($slBadge) | Build $($st.BuildNumber).$($st.UBR) ($($st.Arch))`r`n") +
                            (T "UI hi\u1ec7n t\u1ea1i: SysPref=$($st.SystemPreferredUI) | Override=$($st.WinUIOverride) | User[0]=$u0 | NLS Install=$($st.NlsInstallLangHex) Default=$($st.NlsDefaultHex)`r`n") +
                            (T "G\u00f3i \u0111\u00e3 c\u00e0i: MUI=[$muiStr] | LXP=[$lxpStr] | Savio-LangLock: $lockStr")
+
+        $curUiTag = if ($st.WinUIOverride) { $st.WinUIOverride } elseif ($st.UserLanguageList -and $st.UserLanguageList.Count -gt 0) { $st.UserLanguageList[0] } elseif ($st.SystemPreferredUI) { $st.SystemPreferredUI } else { 'en-US' }
+        $flagBanner.SourceTag = [string]$curUiTag
+        $flagBanner.Invalidate()
 
         if ($st.HasOemConflict) {
             $lblOemWarn.Text = T "C\u1ea3nh b\u00e1o: Ph\u00e1t hi\u1ec7n nhi\u1ec1u g\u00f3i MUI OEM ($muiStr) tr\u00ean Home SL - n\u00ean b\u1eadt t\u00f9y ch\u1ecdn g\u1ee1 g\u00f3i xung \u0111\u1ed9t."
@@ -3143,7 +4045,18 @@ function Start-GuiApp {
             $chkViQwerty.Enabled = $isVi -and (-not $sync.IsRunning)
             $chkViQwerty.Checked = $isVi
             $chkPreferUup.Checked = ($script:CachedIsSingleLang -and (-not $meta.IsLip))
-        } catch { }
+
+            $typeLbl = if ($meta.IsLip) { 'LIP' } else { 'Full MUI' }
+            $flagBanner.TargetTag = $meta.Tag
+            $flagBanner.TargetTitle = (T $meta.NameUi)
+            $flagBanner.TargetSubtitle = "$($meta.Tag) ($typeLbl)"
+            $flagBanner.Invalidate()
+        } catch {
+            $flagBanner.TargetTag = $tag
+            $flagBanner.TargetTitle = $tag
+            $flagBanner.TargetSubtitle = 'Custom BCP-47'
+            $flagBanner.Invalidate()
+        }
     }
 
     $cmbLang.Add_SelectedIndexChanged($syncDefaultsForLanguage)
@@ -3224,16 +4137,26 @@ function Start-GuiApp {
         if ($lblStatus.Text -ne $sync.StatusText) {
             $lblStatus.Text = $sync.StatusText
         }
+
+        # Dynamic timer cadence: 55ms smooth rainbow animation while running, 140ms low-CPU when idle
+        $targetInterval = if ($sync.IsRunning) { 55 } else { 140 }
+        if ($uiTimer.Interval -ne $targetInterval) { $uiTimer.Interval = $targetInterval }
+        $flagBanner.IsActive = [bool]$sync.IsRunning
+
         if ($sync.ProgressStyle -eq 'Marquee') {
-            if ($prgBar.Style -ne [System.Windows.Forms.ProgressBarStyle]::Marquee) {
-                $prgBar.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
-            }
+            $prgBar.IsError = $false
+            $prgBar.IsMarquee = $true
+            $prgBar.StepAnimation()
+            $flagBanner.StepAnimation()
         } else {
-            if ($prgBar.Style -ne [System.Windows.Forms.ProgressBarStyle]::Continuous) {
-                $prgBar.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
-            }
+            $prgBar.IsMarquee = $false
             $pct = [Math]::Min(100, [Math]::Max(0, [int]$sync.ProgressPercent))
             if ($prgBar.Value -ne $pct) { $prgBar.Value = $pct }
+            if ($sync.IsRunning) {
+                $prgBar.IsError = $false
+                $prgBar.StepAnimation()
+                $flagBanner.StepAnimation()
+            }
         }
 
         if ($null -ne $sync.DiagHandle -and $sync.DiagHandle.IsCompleted) {
@@ -3270,6 +4193,9 @@ function Start-GuiApp {
             & $refreshDiagnosticsAsync
 
             if ($sync.Succeeded) {
+                $prgBar.IsError = $false
+                $prgBar.IsMarquee = $false
+                $prgBar.Value = 100
                 $auditLine = if ($sync.AuditSummary) { (T " (\u0110i\u1ec3m \u0111\u1ed3ng b\u1ed9: $($sync.AuditSummary))") } else { '' }
                 $lblStatus.Text = (T 'Ho\u00e0n t\u1ea5t th\u00e0nh c\u00f4ng!') + $auditLine
                 if ($sync.NeedsReboot) {
@@ -3287,6 +4213,9 @@ function Start-GuiApp {
                     [System.Windows.Forms.MessageBox]::Show((T 'C\u00e0i \u0111\u1eb7t ho\u00e0n t\u1ea5t!'), (T 'Th\u00e0nh c\u00f4ng'), 'OK', 'Information') | Out-Null
                 }
             } else {
+                $prgBar.IsMarquee = $false
+                $prgBar.IsError = $true
+                $prgBar.Value = 0
                 $lblStatus.Text = T 'Qu\u00e1 tr\u00ecnh g\u1eb7p l\u1ed7i ho\u1eb7c b\u1ecb h\u1ee7y. Xem nh\u1eadt k\u00fd b\u00ean d\u01b0\u1edbi.'
             }
         }
