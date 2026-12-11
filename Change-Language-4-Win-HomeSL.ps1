@@ -153,14 +153,32 @@ function Write-AppLog {
 function Set-UiProgress {
     param(
         [hashtable]$Sync,
-        [string]$Status = $null,
+        [string]$Status = '',
         [int]$Percent = -1,
+        [int]$SoftMax = -1,
         [string]$Style = 'Continuous'
     )
     if ($null -eq $Sync) { return }
-    if ($null -ne $Status) { $Sync.StatusText = $Status }
-    if ($Percent -ge 0) { $Sync.ProgressPercent = [Math]::Min(100, [Math]::Max(0, $Percent)) }
+    if (-not [string]::IsNullOrEmpty($Status)) { $Sync.StatusText = $Status }
+    if ($Percent -ge 0) {
+        $clamped = [Math]::Min(100, [Math]::Max(0, $Percent))
+        $Sync.ProgressPercent = $clamped
+        if ($SoftMax -ge $clamped) {
+            $Sync.SoftMaxPercent = [Math]::Min(99, $SoftMax)
+        } else {
+            $Sync.SoftMaxPercent = $clamped
+        }
+    } elseif ($SoftMax -ge 0) {
+        $Sync.SoftMaxPercent = [Math]::Min(99, $SoftMax)
+    }
     if ($Style) { $Sync.ProgressStyle = $Style }
+}
+
+function Test-CancelRequested {
+    param([hashtable]$Sync = $null)
+    if ($null -ne $Sync -and $Sync.CancelRequested) {
+        throw 'Da huy tien trinh theo yeu cau nguoi dung.'
+    }
 }
 
 $script:LanguageCatalog = @(
@@ -364,29 +382,42 @@ namespace SavioLangNative {
         }
 
         public static int ExpandManifestDirectory(string directoryPath, string wcpBase64Gzip) {
+            return ExpandManifestDirectory(directoryPath, wcpBase64Gzip, null, null);
+        }
+
+        public static int ExpandManifestDirectory(string directoryPath, string wcpBase64Gzip, Action<int, int> progressCallback, Func<bool> shouldCancel) {
             byte[] wcpSrc = GunzipBase64(wcpBase64Gzip);
             string[] manifests = Directory.GetFiles(directoryPath, "*.manifest", SearchOption.AllDirectories);
+            int total = manifests.Length;
             int expandedCount = 0;
-            foreach (string path in manifests) {
+            for (int idx = 0; idx < total; idx++) {
+                if (shouldCancel != null && (idx % 50 == 0) && shouldCancel()) {
+                    throw new OperationCanceledException("Manifest expansion cancelled");
+                }
+                string path = manifests[idx];
                 byte[] raw = File.ReadAllBytes(path);
-                if (raw.Length < 4) continue;
-                byte[] output = null;
-                // DCM\x01 = 44 43 4D 01
-                if (raw[0] == 0x44 && raw[1] == 0x43 && raw[2] == 0x4D && raw[3] == 0x01) {
-                    output = ApplyMsDelta(wcpSrc, raw, 4);
-                }
-                // DCN\x01 = 44 43 4E 01
-                else if (raw[0] == 0x44 && raw[1] == 0x43 && raw[2] == 0x4E && raw[3] == 0x01) {
-                    output = ApplyMsDelta(null, raw, 4);
-                }
-                // DCS\x01 = 44 43 53 01
-                else if (raw[0] == 0x44 && raw[1] == 0x43 && raw[2] == 0x53 && raw[3] == 0x01) {
-                    output = ExpandDcs(raw);
-                }
+                if (raw.Length >= 4) {
+                    byte[] output = null;
+                    // DCM\x01 = 44 43 4D 01
+                    if (raw[0] == 0x44 && raw[1] == 0x43 && raw[2] == 0x4D && raw[3] == 0x01) {
+                        output = ApplyMsDelta(wcpSrc, raw, 4);
+                    }
+                    // DCN\x01 = 44 43 4E 01
+                    else if (raw[0] == 0x44 && raw[1] == 0x43 && raw[2] == 0x4E && raw[3] == 0x01) {
+                        output = ApplyMsDelta(null, raw, 4);
+                    }
+                    // DCS\x01 = 44 43 53 01
+                    else if (raw[0] == 0x44 && raw[1] == 0x43 && raw[2] == 0x53 && raw[3] == 0x01) {
+                        output = ExpandDcs(raw);
+                    }
 
-                if (output != null && output.Length > 0) {
-                    File.WriteAllBytes(path, output);
-                    expandedCount++;
+                    if (output != null && output.Length > 0) {
+                        File.WriteAllBytes(path, output);
+                        expandedCount++;
+                    }
+                }
+                if (progressCallback != null && (((idx + 1) % 120 == 0) || (idx + 1 == total))) {
+                    progressCallback(idx + 1, total);
                 }
             }
             return expandedCount;
@@ -468,45 +499,49 @@ namespace SavioLangNative {
             long downloaded = 0;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             Exception firstErr = null;
-            var cts = new CancellationTokenSource();
+            using (var cts = new CancellationTokenSource()) {
+                var tasks = new Task[parts];
+                for (int i = 0; i < parts; i++) {
+                    int idx = i;
+                    long start = idx * chunkSize;
+                    long end = (idx == parts - 1) ? (totalBytes - 1) : ((idx + 1) * chunkSize - 1);
+                    partFiles[idx] = destPath + ".part" + idx;
 
-            var tasks = new Task[parts];
-            for (int i = 0; i < parts; i++) {
-                int idx = i;
-                long start = idx * chunkSize;
-                long end = (idx == parts - 1) ? (totalBytes - 1) : ((idx + 1) * chunkSize - 1);
-                partFiles[idx] = destPath + ".part" + idx;
-
-                tasks[idx] = Task.Run(() => {
-                    try {
-                        var req = CreateRequest(url, "GET");
-                        req.AddRange(start, end);
-                        using (var resp = (HttpWebResponse)req.GetResponse())
-                        using (var inStream = resp.GetResponseStream())
-                        using (var fs = new FileStream(partFiles[idx], FileMode.Create, FileAccess.Write, FileShare.None, 65536)) {
-                            byte[] buf = new byte[65536];
-                            int read;
-                            while ((read = inStream.Read(buf, 0, buf.Length)) > 0) {
-                                if (cts.IsCancellationRequested) {
-                                    throw new OperationCanceledException("Download cancelled");
+                    tasks[idx] = Task.Run(() => {
+                        try {
+                            var req = CreateRequest(url, "GET");
+                            req.AddRange(start, end);
+                            using (var resp = (HttpWebResponse)req.GetResponse())
+                            using (var inStream = resp.GetResponseStream())
+                            using (var fs = new FileStream(partFiles[idx], FileMode.Create, FileAccess.Write, FileShare.None, 65536)) {
+                                byte[] buf = new byte[65536];
+                                int read;
+                                while ((read = inStream.Read(buf, 0, buf.Length)) > 0) {
+                                    if (cts.IsCancellationRequested) {
+                                        throw new OperationCanceledException("Download cancelled");
+                                    }
+                                    fs.Write(buf, 0, read);
+                                    Interlocked.Add(ref downloaded, read);
                                 }
-                                fs.Write(buf, 0, read);
-                                Interlocked.Add(ref downloaded, read);
                             }
+                        } catch (Exception ex) {
+                            Interlocked.CompareExchange(ref firstErr, ex, null);
+                            cts.Cancel();
                         }
-                    } catch (Exception ex) {
-                        Interlocked.CompareExchange(ref firstErr, ex, null);
-                        cts.Cancel();
-                    }
-                });
-            }
+                    });
+                }
 
-            while (!Task.WaitAll(tasks, 200)) {
-                if (shouldCancel != null && shouldCancel()) cts.Cancel();
-                if (progressCallback != null) {
-                    long d = Interlocked.Read(ref downloaded);
-                    double mbps = sw.Elapsed.TotalSeconds > 0 ? (d / 1048576.0) / sw.Elapsed.TotalSeconds : 0.0;
-                    progressCallback(d, totalBytes, mbps);
+                while (!Task.WaitAll(tasks, 200)) {
+                    if (shouldCancel != null && shouldCancel()) cts.Cancel();
+                    if (progressCallback != null) {
+                        long d = Interlocked.Read(ref downloaded);
+                        double mbps = sw.Elapsed.TotalSeconds > 0 ? (d / 1048576.0) / sw.Elapsed.TotalSeconds : 0.0;
+                        progressCallback(d, totalBytes, mbps);
+                    }
+                }
+
+                if (cts.IsCancellationRequested && firstErr == null) {
+                    firstErr = new OperationCanceledException("Download cancelled");
                 }
             }
 
@@ -544,11 +579,96 @@ namespace SavioLangNative {
             }
         }
     }
+
+    public class ProcessRunResult {
+        public int ExitCode;
+        public string StdOut;
+        public string StdErr;
+    }
+
+    public static class ProcessRunner {
+        private static readonly System.Text.RegularExpressions.Regex PctRegex =
+            new System.Text.RegularExpressions.Regex(@"(?<![0-9.])(100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?)\s*%", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        public static ProcessRunResult Run(string filePath, string arguments, int timeoutMs, Action<double> percentCallback, Func<bool> shouldCancel) {
+            var psi = new System.Diagnostics.ProcessStartInfo();
+            psi.FileName = filePath;
+            psi.Arguments = arguments ?? "";
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+
+            var outSb = new System.Text.StringBuilder();
+            var errSb = new System.Text.StringBuilder();
+            object outLock = new object();
+            object errLock = new object();
+            int latestPctTenth = -1;
+
+            using (var proc = new System.Diagnostics.Process()) {
+                proc.StartInfo = psi;
+                proc.OutputDataReceived += (s, e) => {
+                    if (e.Data == null) return;
+                    lock (outLock) { outSb.AppendLine(e.Data); }
+                    if (percentCallback != null && e.Data.IndexOf('%') >= 0) {
+                        var m = PctRegex.Match(e.Data);
+                        if (m.Success) {
+                            double val;
+                            if (double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out val)) {
+                                if (val >= 0.0 && val <= 100.0) {
+                                    Interlocked.Exchange(ref latestPctTenth, (int)Math.Round(val * 10.0));
+                                }
+                            }
+                        }
+                    }
+                };
+                proc.ErrorDataReceived += (s, e) => {
+                    if (e.Data == null) return;
+                    lock (errLock) { errSb.AppendLine(e.Data); }
+                };
+
+                proc.Start();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                int lastReported = -1;
+                while (!proc.WaitForExit(150)) {
+                    if (shouldCancel != null && shouldCancel()) {
+                        try { proc.Kill(); } catch { }
+                        throw new OperationCanceledException("Da huy tien trinh theo yeu cau nguoi dung.");
+                    }
+                    if (timeoutMs > 0 && sw.ElapsedMilliseconds >= timeoutMs) {
+                        try { proc.Kill(); } catch { }
+                        throw new TimeoutException("Tien trinh " + filePath + " qua thoi gian cho (" + (timeoutMs / 1000) + "s)");
+                    }
+                    if (percentCallback != null) {
+                        int cur = Volatile.Read(ref latestPctTenth);
+                        if (cur > lastReported) {
+                            lastReported = cur;
+                            percentCallback(cur / 10.0);
+                        }
+                    }
+                }
+                proc.WaitForExit();
+                if (percentCallback != null) {
+                    int cur = Volatile.Read(ref latestPctTenth);
+                    if (cur > lastReported) percentCallback(cur / 10.0);
+                }
+
+                var res = new ProcessRunResult();
+                res.ExitCode = proc.ExitCode;
+                lock (outLock) { res.StdOut = outSb.ToString().Trim(); }
+                lock (errLock) { res.StdErr = errSb.ToString().Trim(); }
+                return res;
+            }
+        }
+    }
 }
 '@
 
 function Ensure-NativeModuleLoaded {
-    if (-not ('SavioLangNative.FastDownloader' -as [type])) {
+    if (-not ('SavioLangNative.ProcessRunner' -as [type])) {
         Add-Type -TypeDefinition $script:NativeCSharpCode -ErrorAction Stop
     }
 }
@@ -1071,12 +1191,16 @@ function Invoke-FastFileDownload {
     param(
         [string]$Url,
         [string]$OutFile,
-        [string]$ExpectedSha256 = $null,
+        [string]$ExpectedSha256 = '',
         [string]$Label = 'file',
+        [int]$RangeStart = 20,
+        [int]$RangeEnd = 48,
         [hashtable]$Sync = $null
     )
     Ensure-NativeModuleLoaded
+    Test-CancelRequested -Sync $Sync
     Write-AppLog "Dang tai $Label (multi-connection HTTP)..." 'INFO' $Sync
+    Set-UiProgress -Sync $Sync -Status "Dang ket noi tai $Label..." -Percent $RangeStart -SoftMax ([Math]::Min($RangeEnd, $RangeStart + 2)) -Style 'Continuous'
 
     $cb = [Action[long, long, double]]{
         param($done, $total, $mbps)
@@ -1084,11 +1208,13 @@ function Invoke-FastFileDownload {
             $doneMb = [math]::Round($done / 1MB, 1)
             $spd = [math]::Round($mbps, 1)
             if ($total -gt 0) {
-                $pct = [int][math]::Min(100, [math]::Floor(($done * 100.0) / $total))
+                $dlPct = [int][math]::Min(100, [math]::Floor(($done * 100.0) / $total))
+                $mapped = $RangeStart + [int][math]::Floor((($RangeEnd - $RangeStart) * $dlPct) / 100.0)
                 $totMb = [math]::Round($total / 1MB, 1)
-                Set-UiProgress -Sync $Sync -Status "Dang tai $Label`: $doneMb / $totMb MB ($pct% - $spd MB/s)" -Percent $pct -Style 'Continuous'
+                Set-UiProgress -Sync $Sync -Status "Dang tai $Label`: $doneMb / $totMb MB ($dlPct% - $spd MB/s)" -Percent $mapped -Style 'Continuous'
             } else {
-                Set-UiProgress -Sync $Sync -Status "Dang tai $Label`: $doneMb MB ($spd MB/s)" -Style 'Marquee'
+                $midPct = [Math]::Min($RangeEnd, $RangeStart + 4)
+                Set-UiProgress -Sync $Sync -Status "Dang tai $Label`: $doneMb MB ($spd MB/s)" -Percent $midPct -SoftMax $RangeEnd -Style 'Continuous'
             }
         }
     }
@@ -1102,7 +1228,8 @@ function Invoke-FastFileDownload {
     if (-not (Test-Path -LiteralPath $OutFile)) {
         throw "Khong tim thay file sau khi tai: $OutFile"
     }
-    if ($ExpectedSha256) {
+    if (-not [string]::IsNullOrEmpty($ExpectedSha256)) {
+        Set-UiProgress -Sync $Sync -Status "Dang kiem tra toan ven SHA-256 cho $Label..." -Percent $RangeEnd -Style 'Continuous'
         $actual = (Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash
         if ($actual -ine $ExpectedSha256) {
             Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
@@ -1129,8 +1256,38 @@ function Invoke-CapturedProcess {
     param(
         [string]$FilePath,
         [string]$Arguments,
-        [int]$TimeoutMs = 900000
+        [int]$TimeoutMs = 900000,
+        [hashtable]$Sync = $null,
+        [int]$RangeStart = -1,
+        [int]$RangeEnd = -1,
+        [string]$ProgressLabel = ''
     )
+    if ($null -ne $Sync) {
+        Ensure-NativeModuleLoaded
+        Test-CancelRequested -Sync $Sync
+        $pctCb = $null
+        if ($RangeStart -ge 0 -and $RangeEnd -gt $RangeStart) {
+            $pctCb = [Action[double]]{
+                param($p)
+                $mapped = $RangeStart + [int][math]::Floor((($RangeEnd - $RangeStart) * $p) / 100.0)
+                $stTxt = if (-not [string]::IsNullOrEmpty($ProgressLabel)) {
+                    "$ProgressLabel ($([int][math]::Round($p))%)"
+                } else { '' }
+                Set-UiProgress -Sync $Sync -Status $stTxt -Percent $mapped -SoftMax $RangeEnd -Style 'Continuous'
+            }
+        }
+        $cancelFn = [Func[bool]]{
+            if ($null -ne $Sync -and $Sync.CancelRequested) { return $true }
+            return $false
+        }
+        $r = [SavioLangNative.ProcessRunner]::Run($FilePath, $Arguments, $TimeoutMs, $pctCb, $cancelFn)
+        return [PSCustomObject]@{
+            ExitCode = $r.ExitCode
+            StdOut   = $r.StdOut
+            StdErr   = $r.StdErr
+        }
+    }
+
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
     $psi.Arguments = $Arguments
@@ -1163,26 +1320,32 @@ function Invoke-CapturedProcess {
 function Install-CabPackage {
     param(
         [string]$CabPath,
+        [int]$RangeStart = 60,
+        [int]$RangeEnd = 66,
         [hashtable]$Sync = $null
     )
     if (-not (Test-Path -LiteralPath $CabPath)) { throw "Khong tim thay file CAB: $CabPath" }
+    Test-CancelRequested -Sync $Sync
     $fileName = [System.IO.Path]::GetFileName($CabPath)
     Write-AppLog "Dang nap goi CAB vao Windows: $fileName ..." 'INFO' $Sync
-    Set-UiProgress -Sync $Sync -Status "Dang cai dat goi $fileName (DISM)..." -Style 'Marquee'
+    Set-UiProgress -Sync $Sync -Status "Dang cai dat goi $fileName (DISM)..." -Percent $RangeStart -SoftMax $RangeEnd -Style 'Continuous'
 
+    # Use dism.exe directly first so we get real-time DISM stdout % progress AND instant Cancel support
+    $res = Invoke-CapturedProcess -FilePath 'dism.exe' -Arguments "/Online /Add-Package /PackagePath:`"$CabPath`" /NoRestart" -Sync $Sync -RangeStart $RangeStart -RangeEnd $RangeEnd -ProgressLabel "Dang nap goi $fileName vao Windows"
+    if ($res.ExitCode -eq 0 -or $res.ExitCode -eq 3010) {
+        Set-UiProgress -Sync $Sync -Percent $RangeEnd -Style 'Continuous'
+        Write-AppLog "DISM da cai dat thanh cong $fileName (ExitCode=$($res.ExitCode))." 'OK' $Sync
+        return $true
+    }
+
+    Write-AppLog "dism.exe tra ve ma $($res.ExitCode), thu lai bang Add-WindowsPackage..." 'WARN' $Sync
     try {
         Add-WindowsPackage -Online -PackagePath $CabPath -NoRestart -ErrorAction Stop | Out-Null
+        Set-UiProgress -Sync $Sync -Percent $RangeEnd -Style 'Continuous'
         Write-AppLog "Da cai dat thanh cong $fileName qua Add-WindowsPackage." 'OK' $Sync
         return $true
     } catch {
-        Write-AppLog "Add-WindowsPackage gap loi ($($_.Exception.Message)), thu lai bang dism.exe..." 'WARN' $Sync
-        $res = Invoke-CapturedProcess -FilePath 'dism.exe' -Arguments "/Online /Add-Package /PackagePath:`"$CabPath`" /NoRestart"
-        # 0 = success, 3010 = success (reboot required)
-        if ($res.ExitCode -eq 0 -or $res.ExitCode -eq 3010) {
-            Write-AppLog "DISM da cai dat thanh cong $fileName (ExitCode=$($res.ExitCode))." 'OK' $Sync
-            return $true
-        }
-        $detail = if ($res.StdErr) { $res.StdErr } elseif ($res.StdOut) { ($res.StdOut -split "`r?`n" | Select-Object -Last 4) -join ' | ' } else { '' }
+        $detail = if ($res.StdErr) { $res.StdErr } elseif ($res.StdOut) { ($res.StdOut -split "`r?`n" | Select-Object -Last 4) -join ' | ' } else { $_.Exception.Message }
         throw "DISM tra ve ma loi $($res.ExitCode) khi cai $fileName ($detail)"
     }
 }
@@ -1190,13 +1353,16 @@ function Install-CabPackage {
 function ConvertFrom-LanguageEsdToCab {
     param(
         [string]$EsdPath,
-        [string]$OutCabPath = $null,
+        [string]$OutCabPath = '',
         [switch]$KeepCab,
+        [int]$RangeStart = 48,
+        [int]$RangeEnd = 62,
         [hashtable]$Sync = $null
     )
     if (-not (Test-Path -LiteralPath $EsdPath)) { throw "Khong tim thay file ESD: $EsdPath" }
     Ensure-NativeModuleLoaded
     Initialize-SavioFolders
+    Test-CancelRequested -Sync $Sync
 
     $baseName = [System.IO.Path]::GetFileNameWithoutExtension($EsdPath)
     $guid = ([Guid]::NewGuid().ToString('N')).Substring(0, 8)
@@ -1208,11 +1374,15 @@ function ConvertFrom-LanguageEsdToCab {
     $generatedCab = Join-Path $cabOutDir $cabFileName
     $movedOut = $false
 
+    $span = [Math]::Max(3, $RangeEnd - $RangeStart)
+    $mid1 = $RangeStart + [int][math]::Floor($span * 0.35)
+    $mid2 = $RangeStart + [int][math]::Floor($span * 0.65)
+
     New-Item -ItemType Directory -Path $extractDir, $cabOutDir -Force | Out-Null
     try {
         Write-AppLog "Buoc ESD->CAB [1/3]: Dang giai nen anh ESD ($baseName)..." 'INFO' $Sync
-        Set-UiProgress -Sync $Sync -Status 'Dang giai nen goi ESD (DISM Apply-Image)...' -Style 'Marquee'
-        $pApply = Invoke-CapturedProcess -FilePath 'dism.exe' -Arguments "/Apply-Image /ImageFile:`"$EsdPath`" /Index:1 /ApplyDir:`"$extractDir`""
+        Set-UiProgress -Sync $Sync -Status 'Buoc ESD->CAB [1/3]: Dang giai nen goi ESD (DISM)...' -Percent $RangeStart -SoftMax $mid1 -Style 'Continuous'
+        $pApply = Invoke-CapturedProcess -FilePath 'dism.exe' -Arguments "/Apply-Image /ImageFile:`"$EsdPath`" /Index:1 /ApplyDir:`"$extractDir`"" -Sync $Sync -RangeStart $RangeStart -RangeEnd $mid1 -ProgressLabel 'Buoc ESD->CAB [1/3]: Giai nen ESD'
         if ($pApply.ExitCode -ne 0) {
             throw "DISM /Apply-Image that bai (ExitCode=$($pApply.ExitCode)): $($pApply.StdOut)"
         }
@@ -1224,13 +1394,27 @@ function ConvertFrom-LanguageEsdToCab {
             }
         }
 
+        Test-CancelRequested -Sync $Sync
         Write-AppLog 'Buoc ESD->CAB [2/3]: Dang giai ma WinSxS manifests (msdelta/cabinet)...' 'INFO' $Sync
-        Set-UiProgress -Sync $Sync -Status 'Dang giai ma cac manifest nen (DCM/DCN/DCS)...' -Style 'Marquee'
-        $expanded = [SavioLangNative.SxsExpand]::ExpandManifestDirectory($extractDir, $script:WcpSrcManifestGzipB64)
+        Set-UiProgress -Sync $Sync -Status 'Buoc ESD->CAB [2/3]: Dang giai ma manifests (DCM/DCN/DCS)...' -Percent $mid1 -SoftMax $mid2 -Style 'Continuous'
+        $manCb = [Action[int, int]]{
+            param($doneM, $totM)
+            if ($null -ne $Sync -and $totM -gt 0) {
+                $mPct = [int][math]::Floor(($doneM * 100.0) / $totM)
+                $mapped = $mid1 + [int][math]::Floor((($mid2 - $mid1) * $mPct) / 100.0)
+                Set-UiProgress -Sync $Sync -Status "Buoc ESD->CAB [2/3]: Giai ma manifests $doneM / $totM ($mPct%)..." -Percent $mapped -Style 'Continuous'
+            }
+        }
+        $manCancel = [Func[bool]]{
+            if ($null -ne $Sync -and $Sync.CancelRequested) { return $true }
+            return $false
+        }
+        $expanded = [SavioLangNative.SxsExpand]::ExpandManifestDirectory($extractDir, $script:WcpSrcManifestGzipB64, $manCb, $manCancel)
         Write-AppLog "Da giai ma $expanded file .manifest thanh cong." 'OK' $Sync
 
+        Test-CancelRequested -Sync $Sync
         Write-AppLog 'Buoc ESD->CAB [3/3]: Dang dong goi thanh file .CAB bang makecab.exe...' 'INFO' $Sync
-        Set-UiProgress -Sync $Sync -Status 'Dang tao file .CAB chuan DISM (makecab)...' -Style 'Marquee'
+        Set-UiProgress -Sync $Sync -Status 'Buoc ESD->CAB [3/3]: Dang dong goi file .CAB (makecab)...' -Percent $mid2 -SoftMax $RangeEnd -Style 'Continuous'
 
         $sb = New-Object System.Text.StringBuilder
         [void]$sb.AppendLine('.OPTION EXPLICIT')
@@ -1261,13 +1445,13 @@ function ConvertFrom-LanguageEsdToCab {
         }
         [System.IO.File]::WriteAllText($ddfPath, $sb.ToString(), [System.Text.Encoding]::ASCII)
 
-        $pCab = Invoke-CapturedProcess -FilePath 'makecab.exe' -Arguments "/F `"$ddfPath`""
+        $pCab = Invoke-CapturedProcess -FilePath 'makecab.exe' -Arguments "/F `"$ddfPath`"" -Sync $Sync -RangeStart $mid2 -RangeEnd $RangeEnd -ProgressLabel 'Buoc ESD->CAB [3/3]: Dong goi .CAB'
         if ($pCab.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $generatedCab)) {
             throw "makecab.exe that bai (ExitCode=$($pCab.ExitCode)): $($pCab.StdOut) $($pCab.StdErr)"
         }
 
         $finalCab = $generatedCab
-        if ($OutCabPath) {
+        if (-not [string]::IsNullOrEmpty($OutCabPath)) {
             $outParent = [System.IO.Path]::GetDirectoryName($OutCabPath)
             if ($outParent -and -not (Test-Path -LiteralPath $outParent)) {
                 New-Item -ItemType Directory -Path $outParent -Force | Out-Null
@@ -1282,13 +1466,14 @@ function ConvertFrom-LanguageEsdToCab {
             Write-AppLog "Da luu ban sao file CAB ra Desktop: $desktopCab" 'OK' $Sync
         }
 
+        Set-UiProgress -Sync $Sync -Percent $RangeEnd -Style 'Continuous'
         $cabSizeMB = [math]::Round((Get-Item -LiteralPath $finalCab).Length / 1MB, 1)
         Write-AppLog "Chuyen doi ESD -> CAB hoan tat: $finalCab ($cabSizeMB MB)." 'OK' $Sync
         return $finalCab
     } finally {
         Remove-DirectoryForceWithAcl -DirPath $extractDir
         Remove-Item -LiteralPath $ddfPath -Force -ErrorAction SilentlyContinue
-        if ($OutCabPath -or $movedOut -or -not (Test-Path -LiteralPath $generatedCab)) {
+        if ((-not [string]::IsNullOrEmpty($OutCabPath)) -or $movedOut -or -not (Test-Path -LiteralPath $generatedCab)) {
             Remove-DirectoryForceWithAcl -DirPath $cabOutDir
         }
     }
@@ -1389,10 +1574,11 @@ function Install-FromWindowsUpdate {
         [hashtable]$Sync = $null
     )
     Write-AppLog "Thu tai va cai $Tag tu Windows Update..." 'INFO' $Sync
-    Set-UiProgress -Sync $Sync -Status "Dang cai dat $Tag tu Windows Update..." -Style 'Marquee'
+    Set-UiProgress -Sync $Sync -Status "Dang ket noi Windows Update cho $Tag..." -Percent 12 -SoftMax 18 -Style 'Continuous'
 
     $wuBackup = $null
     try {
+        Test-CancelRequested -Sync $Sync
         if ($ManageWuPause) {
             $wuBackup = Enter-WuUnpause -Sync $Sync
         }
@@ -1422,10 +1608,12 @@ function Install-FromWindowsUpdate {
 
             if ($capsToAdd.Count -gt 1) {
                 try {
+                    Set-UiProgress -Sync $Sync -Status "Dang nap gop $($capsToAdd.Count) goi capability $Tag (DISM)..." -Percent 16 -SoftMax 32 -Style 'Continuous'
                     Write-AppLog "[DISM Batch] Dang nap gop $($capsToAdd.Count) capability ($($capsToAdd -join ', ')) trong 1 phien CBS..." 'INFO' $Sync
                     $dismArgs = '/Online /Add-Capability ' + (($capsToAdd | ForEach-Object { "/CapabilityName:$_" }) -join ' ')
-                    $dr = Invoke-CapturedProcess -FilePath 'dism.exe' -Arguments $dismArgs -TimeoutMs 180000
+                    $dr = Invoke-CapturedProcess -FilePath 'dism.exe' -Arguments $dismArgs -TimeoutMs 180000 -Sync $Sync -RangeStart 16 -RangeEnd 32 -ProgressLabel "Dang cai capability $Tag"
                     if ($dr.ExitCode -eq 0 -or $dr.ExitCode -eq 3010) {
+                        Set-UiProgress -Sync $Sync -Percent 32 -Style 'Continuous'
                         Write-AppLog "[DISM Batch] Da cai dat xong $($capsToAdd.Count) capability cho $Tag." 'OK' $Sync
                     } else {
                         Write-AppLog "[DISM Batch] Tra ve ma $($dr.ExitCode), thu cai le Language.Basic..." 'WARN' $Sync
@@ -1437,14 +1625,22 @@ function Install-FromWindowsUpdate {
                 }
             } elseif ($capsToAdd.Count -eq 1) {
                 try {
-                    Add-WindowsCapability -Online -Name $capsToAdd[0] -ErrorAction Stop | Out-Null
-                    Write-AppLog "Da cai dat $($capsToAdd[0]) qua Windows Update." 'OK' $Sync
+                    Set-UiProgress -Sync $Sync -Status "Dang cai goi ban phim/FOD ($($capsToAdd[0])) qua Windows Update..." -Percent 16 -SoftMax 30 -Style 'Continuous'
+                    $dr1 = Invoke-CapturedProcess -FilePath 'dism.exe' -Arguments "/Online /Add-Capability /CapabilityName:$($capsToAdd[0])" -TimeoutMs 180000 -Sync $Sync -RangeStart 16 -RangeEnd 30 -ProgressLabel "Dang cai $($capsToAdd[0])"
+                    if ($dr1.ExitCode -eq 0 -or $dr1.ExitCode -eq 3010) {
+                        Set-UiProgress -Sync $Sync -Percent 30 -Style 'Continuous'
+                        Write-AppLog "Da cai dat $($capsToAdd[0]) qua Windows Update." 'OK' $Sync
+                    } else {
+                        Add-WindowsCapability -Online -Name $capsToAdd[0] -ErrorAction Stop | Out-Null
+                        Write-AppLog "Da cai dat $($capsToAdd[0]) qua Windows Update." 'OK' $Sync
+                    }
                 } catch {
                     Write-AppLog "Add-WindowsCapability ($Tag) khong thanh cong: $($_.Exception.Message)" 'WARN' $Sync
                 }
             }
         }
 
+        Test-CancelRequested -Sync $Sync
         if (-not $SkipDisplayInstall -and ($Mode -eq 'Full' -or $Mode -eq 'Display')) {
             if (Get-Command 'Install-Language' -ErrorAction SilentlyContinue) {
                 try {
@@ -1454,14 +1650,17 @@ function Install-FromWindowsUpdate {
                     $ilCmd = "Install-Language -Language '$Tag' -ExcludeFeatures -ErrorAction Stop | Out-Null"
                     $encIl = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($ilCmd))
                     Write-AppLog "Dang goi Install-Language ($Tag -ExcludeFeatures, gioi han cho ${InstallLangTimeoutSec}s)..." 'INFO' $Sync
-                    $resIl = Invoke-CapturedProcess -FilePath $psExe -Arguments "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encIl" -TimeoutMs $timeoutMs
+                    Set-UiProgress -Sync $Sync -Status "Dang tai va cai goi hien thi $Tag tu Windows Update..." -Percent 32 -SoftMax 58 -Style 'Continuous'
+                    $resIl = Invoke-CapturedProcess -FilePath $psExe -Arguments "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encIl" -TimeoutMs $timeoutMs -Sync $Sync -RangeStart 32 -RangeEnd 58 -ProgressLabel "Install-Language ($Tag)"
                     if ($resIl.ExitCode -eq 0) {
+                        Set-UiProgress -Sync $Sync -Percent 60 -Style 'Continuous'
                         Write-AppLog "Install-Language ($Tag) hoan tat." 'OK' $Sync
                     } else {
                         $errDetail = if ($resIl.StdErr) { ($resIl.StdErr -split "`r?`n" | Select-Object -First 3) -join ' ' } else { "ExitCode=$($resIl.ExitCode)" }
                         Write-AppLog "Install-Language ($Tag) khong thanh cong: $errDetail" 'WARN' $Sync
                     }
                 } catch {
+                    if ($_.Exception -is [System.OperationCanceledException] -or $_.Exception.Message -match 'Da huy') { throw $_ }
                     Write-AppLog "Install-Language ($Tag) khong thanh cong / qua thoi gian cho: $($_.Exception.Message)" 'WARN' $Sync
                 }
             } else {
@@ -1480,6 +1679,7 @@ function Install-FromMicrosoftStore {
         [string]$Tag,
         [hashtable]$Sync = $null
     )
+    Test-CancelRequested -Sync $Sync
     $meta = Resolve-LanguageMeta -Tag $Tag
     if (-not $meta.StoreId) { return $false }
 
@@ -1490,11 +1690,11 @@ function Install-FromMicrosoftStore {
     }
 
     Write-AppLog "Thu cai goi LXP $Tag tu Microsoft Store qua winget ($($meta.StoreId))..." 'INFO' $Sync
-    Set-UiProgress -Sync $Sync -Status "Dang tai LXP $Tag tu Microsoft Store (winget)..." -Style 'Marquee'
+    Set-UiProgress -Sync $Sync -Status "Dang tai LXP $Tag tu Microsoft Store (winget)..." -Percent 36 -SoftMax 58 -Style 'Continuous'
     $wgArgs = "install --id $($meta.StoreId) --exact --source msstore --accept-package-agreements --accept-source-agreements --disable-interactivity"
     $bypassToggled = $false
     try {
-        $p = Invoke-CapturedProcess -FilePath $winget -Arguments $wgArgs -TimeoutMs 300000
+        $p = Invoke-CapturedProcess -FilePath $winget -Arguments $wgArgs -TimeoutMs 300000 -Sync $Sync -RangeStart 36 -RangeEnd 58 -ProgressLabel "Tai LXP $Tag tu Store"
         if ($p.ExitCode -ne 0) {
             $summary = Get-WingetOutputSummary -StdOut $p.StdOut -StdErr $p.StdErr
             $hexCode = ('0x{0:X8}' -f ($p.ExitCode -band 0xFFFFFFFFL))
@@ -1506,11 +1706,13 @@ function Install-FromMicrosoftStore {
                 $prevBypass = Get-WingetBypassPinningState -WingetPath $winget
                 if ($prevBypass -eq $false -or $null -eq $prevBypass) {
                     Write-AppLog 'Phat hien loi chung chi Store (0x8A15005E) -> tam bat BypassCertificatePinningForMicrosoftStore va thu lai...' 'INFO' $Sync
-                    $en = Invoke-CapturedProcess -FilePath $winget -Arguments 'settings --enable BypassCertificatePinningForMicrosoftStore' -TimeoutMs 15000
+                    Set-UiProgress -Sync $Sync -Status "Dang thu lai Microsoft Store (bo qua ghim chung chi)..." -Percent 42 -SoftMax 60 -Style 'Continuous'
+                    $en = Invoke-CapturedProcess -FilePath $winget -Arguments 'settings --enable BypassCertificatePinningForMicrosoftStore' -TimeoutMs 15000 -Sync $Sync
                     if ($en.ExitCode -eq 0) {
                         $bypassToggled = ($prevBypass -eq $false)
-                        $p2 = Invoke-CapturedProcess -FilePath $winget -Arguments $wgArgs -TimeoutMs 300000
+                        $p2 = Invoke-CapturedProcess -FilePath $winget -Arguments $wgArgs -TimeoutMs 300000 -Sync $Sync -RangeStart 42 -RangeEnd 60 -ProgressLabel "Tai LXP $Tag tu Store"
                         if ($p2.ExitCode -eq 0) {
+                            Set-UiProgress -Sync $Sync -Percent 62 -Style 'Continuous'
                             Write-AppLog "winget cai thanh cong LXP $Tag sau khi bo qua kiem tra ghim chung chi." 'OK' $Sync
                         } else {
                             $sum2 = Get-WingetOutputSummary -StdOut $p2.StdOut -StdErr $p2.StdErr
@@ -1523,9 +1725,11 @@ function Install-FromMicrosoftStore {
                 }
             }
         } else {
+            Set-UiProgress -Sync $Sync -Percent 62 -Style 'Continuous'
             Write-AppLog "winget cai dat LXP $Tag tu Microsoft Store thanh cong." 'OK' $Sync
         }
     } catch {
+        if ($_.Exception -is [System.OperationCanceledException] -or $_.Exception.Message -match 'Da huy') { throw $_ }
         Write-AppLog "winget gap loi: $($_.Exception.Message)" 'WARN' $Sync
     } finally {
         if ($bypassToggled) {
@@ -1598,7 +1802,7 @@ function Install-FromUupDump {
     }
 
     Write-AppLog "Dang tim ban Windows build $buildNumber ($arch) tren UUPDump..." 'INFO' $Sync
-    Set-UiProgress -Sync $Sync -Status "Dang tra cuu build $buildNumber ($arch) tren UUPDump..." -Style 'Marquee'
+    Set-UiProgress -Sync $Sync -Status "Dang tra cuu build $buildNumber ($arch) tren UUPDump..." -Percent 15 -SoftMax 20 -Style 'Continuous'
 
     $searchBuilds = @($buildNumber)
     if ($meta.IsLip -and $Mode -ne 'Keyboard' -and [int]$buildNumber -ge 22000) {
@@ -1638,7 +1842,9 @@ function Install-FromUupDump {
 
         $ordered = @($candidates | Sort-Object { [long]$_.created } -Descending | Select-Object -First 4)
         foreach ($cand in $ordered) {
+            Test-CancelRequested -Sync $Sync
             Write-AppLog "Dang kiem tra file trong ban: $($cand.title)..." 'INFO' $Sync
+            Set-UiProgress -Sync $Sync -Status "Dang lay danh sach goi tu UUPDump ($($cand.build))..." -Percent 18 -SoftMax 22 -Style 'Continuous'
             $fileMap = @{}
             $triedUrls = @(
                 "https://api.uupdump.net/get.php?id=$($cand.uuid)&lang=$tagLower",
@@ -1673,9 +1879,10 @@ function Install-FromUupDump {
                     $entry = $fileMap[$basicName]
                     $basicPath = Join-Path $script:StagingRoot $basicName
                     try {
-                        Invoke-FastFileDownload -Url $entry.url -OutFile $basicPath -ExpectedSha256 $entry.sha256 -Label $basicName -Sync $Sync
-                        $installedBasic = Install-CabPackage -CabPath $basicPath -Sync $Sync
+                        Invoke-FastFileDownload -Url $entry.url -OutFile $basicPath -ExpectedSha256 $entry.sha256 -Label $basicName -RangeStart 20 -RangeEnd 26 -Sync $Sync
+                        $installedBasic = Install-CabPackage -CabPath $basicPath -RangeStart 26 -RangeEnd 30 -Sync $Sync
                     } catch {
+                        if ($_.Exception -is [System.OperationCanceledException] -or $_.Exception.Message -match 'Da huy') { throw $_ }
                         Write-AppLog "Loi tai/cai Basic FOD ($basicName): $($_.Exception.Message)" 'WARN' $Sync
                     } finally {
                         Remove-Item -LiteralPath $basicPath -Force -ErrorAction SilentlyContinue
@@ -1697,13 +1904,16 @@ function Install-FromUupDump {
                     $entry = $fileMap[$lxpName]
                     $lxpPath = Join-Path $script:StagingRoot $lxpName
                     try {
-                        Invoke-FastFileDownload -Url $entry.url -OutFile $lxpPath -ExpectedSha256 $entry.sha256 -Label $lxpName -Sync $Sync
+                        Invoke-FastFileDownload -Url $entry.url -OutFile $lxpPath -ExpectedSha256 $entry.sha256 -Label $lxpName -RangeStart 30 -RangeEnd 54 -Sync $Sync
+                        Set-UiProgress -Sync $Sync -Status "Dang cai dat goi LXP $lxpName..." -Percent 55 -SoftMax 64 -Style 'Continuous'
                         $null = Install-AppxLxpPackage -PackagePath $lxpPath -Label $lxpName -Sync $Sync
                         if (Test-DisplayPackInstalled -Tag $normTag) {
                             $installedDisplay = $true
+                            Set-UiProgress -Sync $Sync -Percent 65 -Style 'Continuous'
                             Write-AppLog "Da cai dat thanh cong $lxpName." 'OK' $Sync
                         }
                     } catch {
+                        if ($_.Exception -is [System.OperationCanceledException] -or $_.Exception.Message -match 'Da huy') { throw $_ }
                         Write-AppLog "Loi cai LXP ($lxpName): $($_.Exception.Message)" 'WARN' $Sync
                     } finally {
                         Remove-Item -LiteralPath $lxpPath -Force -ErrorAction SilentlyContinue
@@ -1716,8 +1926,8 @@ function Install-FromUupDump {
                         $entry = $fileMap[$cabName]
                         $cabPath = Join-Path $script:StagingRoot $cabName
                         try {
-                            Invoke-FastFileDownload -Url $entry.url -OutFile $cabPath -ExpectedSha256 $entry.sha256 -Label $cabName -Sync $Sync
-                            if (Install-CabPackage -CabPath $cabPath -Sync $Sync) {
+                            Invoke-FastFileDownload -Url $entry.url -OutFile $cabPath -ExpectedSha256 $entry.sha256 -Label $cabName -RangeStart 30 -RangeEnd 55 -Sync $Sync
+                            if (Install-CabPackage -CabPath $cabPath -RangeStart 55 -RangeEnd 65 -Sync $Sync) {
                                 $installedDisplay = $true
                                 if ($KeepCab) {
                                     $deskCab = Join-Path ([Environment]::GetFolderPath('Desktop')) $cabName
@@ -1725,6 +1935,7 @@ function Install-FromUupDump {
                                 }
                             }
                         } catch {
+                            if ($_.Exception -is [System.OperationCanceledException] -or $_.Exception.Message -match 'Da huy') { throw $_ }
                             Write-AppLog "Loi tai/cai CAB ($cabName): $($_.Exception.Message)" 'WARN' $Sync
                         } finally {
                             Remove-Item -LiteralPath $cabPath -Force -ErrorAction SilentlyContinue
@@ -1742,12 +1953,13 @@ function Install-FromUupDump {
                         $esdPath = Join-Path $script:StagingRoot $esdName
                         $cabOutPath = Join-Path $script:StagingRoot (([System.IO.Path]::GetFileNameWithoutExtension($esdName)) + '_' + ([Guid]::NewGuid().ToString('N').Substring(0,6)) + '.cab')
                         try {
-                            Invoke-FastFileDownload -Url $entry.url -OutFile $esdPath -ExpectedSha256 $entry.sha256 -Label $esdName -Sync $Sync
-                            $convertedCab = ConvertFrom-LanguageEsdToCab -EsdPath $esdPath -OutCabPath $cabOutPath -KeepCab:$KeepCab -Sync $Sync
-                            if (Install-CabPackage -CabPath $convertedCab -Sync $Sync) {
+                            Invoke-FastFileDownload -Url $entry.url -OutFile $esdPath -ExpectedSha256 $entry.sha256 -Label $esdName -RangeStart 30 -RangeEnd 48 -Sync $Sync
+                            $convertedCab = ConvertFrom-LanguageEsdToCab -EsdPath $esdPath -OutCabPath $cabOutPath -KeepCab:$KeepCab -RangeStart 48 -RangeEnd 60 -Sync $Sync
+                            if (Install-CabPackage -CabPath $convertedCab -RangeStart 60 -RangeEnd 66 -Sync $Sync) {
                                 $installedDisplay = $true
                             }
                         } catch {
+                            if ($_.Exception -is [System.OperationCanceledException] -or $_.Exception.Message -match 'Da huy') { throw $_ }
                             Write-AppLog "Loi chuyen doi/cai ESD ($esdName): $($_.Exception.Message)" 'ERROR' $Sync
                         } finally {
                             Remove-Item -LiteralPath $esdPath -Force -ErrorAction SilentlyContinue
@@ -1810,6 +2022,7 @@ function Ensure-TargetLanguageInstalled {
     }
     if ($alreadyOk) {
         Write-AppLog "Goi ngon ngu $normTag da co san tren may." 'OK' $Sync
+        Set-UiProgress -Sync $Sync -Status "Goi ngon ngu $normTag da co san, chuan bi ap dung..." -Percent 62 -Style 'Continuous'
         return $true
     }
 
@@ -1888,7 +2101,7 @@ function Remove-ConflictingOemPackages {
     }
 
     Write-AppLog "Dang kiem tra va go cac goi ngon ngu OEM xung dot (chi giu lai: $($keepTags -join ', '))..." 'INFO' $Sync
-    Set-UiProgress -Sync $Sync -Status 'Dang go goi ngon ngu OEM xung dot (ASUS/MSI fix)...' -Style 'Marquee'
+    Set-UiProgress -Sync $Sync -Status 'Dang kiem tra va go goi ngon ngu OEM xung dot (ASUS/MSI fix)...' -Percent 67 -SoftMax 72 -Style 'Continuous'
 
     # Temporarily point system UI to en-US (if installed) so Windows releases lock on OEM MUI like th-TH/zh-CN
     if (Test-FullMuiInstalled -Tag 'en-US') {
@@ -2396,7 +2609,7 @@ function Apply-DisplayLanguageSettings {
     }
 
     Write-AppLog "Dang ap dung dong bo sau da lop cho ngon ngu hien thi ($normTag / HEX=$hexId)..." 'INFO' $Sync
-    Set-UiProgress -Sync $Sync -Status "Dang dong bo sau cac lop ngon ngu cho $normTag..." -Style 'Marquee'
+    Set-UiProgress -Sync $Sync -Status "Dang dong bo Preferred Languages cho $normTag..." -Percent 74 -SoftMax 77 -Style 'Continuous'
 
     $prefArr = if ($meta.IsLip -and ($normTag -ine 'en-US')) { @($normTag, 'en-US') } else { @($normTag) }
 
@@ -2411,6 +2624,7 @@ function Apply-DisplayLanguageSettings {
     $userListOk = Set-UserPreferredLanguageFirst -TargetTag $normTag -KeepEnUsSecond $keepEnSecond -KeepEnUsQwertyForVi $KeepEnUsQwertyForVi -Sync $Sync
 
     # 3) User UI Override & Desktop/MUI Pending Registry keys
+    Set-UiProgress -Sync $Sync -Status "Dang ap dung Override, Registry MUI & NLS cho $normTag..." -Percent 78 -SoftMax 81 -Style 'Continuous'
     try {
         Set-WinUILanguageOverride -Language $normTag -ErrorAction Stop | Out-Null
     } catch {
@@ -2453,6 +2667,7 @@ function Apply-DisplayLanguageSettings {
     Set-SafeRegistryValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\Language' 'Default' 'String' $hexId
 
     # 5) Sync Welcome Screen & System Service Hives (.DEFAULT, LocalService S-1-5-19, NetworkService S-1-5-20)
+    Set-UiProgress -Sync $Sync -Status "Dang dong bo Welcome Screen & cac System Hive..." -Percent 82 -SoftMax 85 -Style 'Continuous'
     try {
         if (Get-Command Copy-UserInternationalSettingsToSystem -ErrorAction SilentlyContinue) {
             Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true -ErrorAction SilentlyContinue | Out-Null
@@ -2473,6 +2688,7 @@ function Apply-DisplayLanguageSettings {
     } catch { }
 
     # 6) Re-register target LXP Appx manifest (fixes half-English Settings)
+    Set-UiProgress -Sync $Sync -Status "Dang dang ky lai LXP & don cache giao dien (MuiCache/MrtCache)..." -Percent 85 -SoftMax 88 -Style 'Continuous'
     try {
         $key = $normTag.Replace('-', '').ToLowerInvariant()
         $lxpPkg = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object {
@@ -2513,15 +2729,17 @@ function Apply-DisplayLanguageSettings {
     try {
         $mcb = Join-Path $env:SystemRoot 'System32\mcbuilder.exe'
         if (Test-Path -LiteralPath $mcb) {
+            Set-UiProgress -Sync $Sync -Status 'Dang dung lai cache tai nguyen MUI (mcbuilder.exe)...' -Percent 88 -SoftMax 92 -Style 'Continuous'
             Write-AppLog '[Cache] Dang chay mcbuilder.exe dung lai cache tai nguyen MUI...' 'INFO' $Sync
-            $mr = Invoke-CapturedProcess -FilePath $mcb -Arguments '' -TimeoutMs 45000
+            $mr = Invoke-CapturedProcess -FilePath $mcb -Arguments '' -TimeoutMs 45000 -Sync $Sync
             Write-AppLog "[Cache] mcbuilder.exe ket thuc (exit $($mr.ExitCode))." 'INFO' $Sync
         }
     } catch {
         Write-AppLog "[Cache] mcbuilder.exe bo qua: $($_.Exception.Message)" 'WARN' $Sync
     }
 
-    # 8) Trigger Windows LanguageComponentsInstaller tasks, prevent silent auto-uninstall, prompt Store UWP & WU satellite packs
+    # 8) Trigger Windows LanguageComponentsInstaller tasks, prevent silent auto-uninstall, prompt Store UWP
+    Set-UiProgress -Sync $Sync -Status 'Dang dong bo ngon ngu ung dung Store / UWP...' -Percent 93 -SoftMax 95 -Style 'Continuous'
     try {
         $uninstTask = Get-ScheduledTask -TaskPath '\Microsoft\Windows\LanguageComponentsInstaller\' -TaskName 'Uninstallation' -ErrorAction SilentlyContinue
         if ($uninstTask -and $uninstTask.State -ne 'Disabled') {
@@ -2551,9 +2769,11 @@ function Apply-DisplayLanguageSettings {
     } catch { }
 
     # 9) Safe BCD Boot Locale Sync (uses Base MUI for LIP so bootmgr never lacks .mui files; /d keeps UEFI boot order!)
+    Set-UiProgress -Sync $Sync -Status 'Dang dong bo ngon ngu khoi dong (BCD / bcdboot)...' -Percent 95 -SoftMax 97 -Style 'Continuous'
     Sync-BootLocale -TargetTag $normTag -Sync $Sync
 
     # 10) Manage Savio-LangLock Task
+    Set-UiProgress -Sync $Sync -Status 'Dang cau hinh Savio-LangLock & kiem tra 10 lop dong bo...' -Percent 97 -SoftMax 99 -Style 'Continuous'
     Set-LangLockTask -TargetTag $normTag -HexId $hexId -IsLip $meta.IsLip -Enable $EnableLangLock -KeepEnUsQwertyForVi $KeepEnUsQwertyForVi -Sync $Sync
 
     # 11) Final 10-Point Verification Audit + Auto One-Shot Post-Reboot Finalizer if CBS is InstallPending
@@ -2629,8 +2849,10 @@ function Invoke-LanguageChangeJob {
     try {
         Initialize-SavioFolders
         Write-AppLog "=== BAT DAU TIEN TRINH: $normTag | Che do: $Mode ===" 'INFO' $Sync
+        Set-UiProgress -Sync $Sync -Status "Dang tao ban sao luu cau hinh ngon ngu (Snapshot)..." -Percent 4 -SoftMax 8 -Style 'Continuous'
         $null = Save-LanguageSnapshot -TargetTag $normTag -Sync $Sync
 
+        Set-UiProgress -Sync $Sync -Status "Dang kiem tra goi ngon ngu $normTag tren he thong..." -Percent 8 -SoftMax 12 -Style 'Continuous'
         $pkgOk = Ensure-TargetLanguageInstalled -Tag $normTag -Mode $Mode -KeepCab:$KeepCab -PreferUupFast:$PreferUupFast -ManageWuPause $ManageWuPause -Sync $Sync
         if (-not $pkgOk) {
             Write-AppLog "THAT BAI: Khong tai hoac xac nhan duoc goi ngon ngu $normTag. Tool DUNG lai va KHONG thay doi Registry de tranh loi giao dien." 'ERROR' $Sync
@@ -2638,11 +2860,14 @@ function Invoke-LanguageChangeJob {
             return $false
         }
 
+        Test-CancelRequested -Sync $Sync
         if ($Mode -eq 'Keyboard') {
+            Set-UiProgress -Sync $Sync -Status "Dang kich hoat bo go va thanh ban phim $normTag..." -Percent 85 -SoftMax 98 -Style 'Continuous'
             Enable-KeyboardAndLangBar -Tag $normTag -AddToList $true -Sync $Sync
         } else {
             Apply-DisplayLanguageSettings -Tag $normTag -RemoveOemConflicts $RemoveOem -EnableLangLock $EnableLangLock -KeepEnUsQwertyForVi $KeepEnUsQwertyForVi -Sync $Sync
             if ($Mode -eq 'Full') {
+                Set-UiProgress -Sync $Sync -Status 'Dang kich hoat thanh chuyen doi ngon ngu ban phim (ctfmon)...' -Percent 99 -Style 'Continuous'
                 Enable-KeyboardAndLangBar -Tag $normTag -AddToList $false -Sync $Sync
             }
         }
@@ -2681,22 +2906,27 @@ function Invoke-LocalPackageJob {
         Initialize-SavioFolders
         $ext = [System.IO.Path]::GetExtension($PackageFilePath).ToLowerInvariant()
         Write-AppLog "=== XU LY FILE CUC BO: $PackageFilePath ===" 'INFO' $Sync
+        Set-UiProgress -Sync $Sync -Status 'Dang tao ban sao luu cau hinh ngon ngu (Snapshot)...' -Percent 5 -SoftMax 10 -Style 'Continuous'
         $null = Save-LanguageSnapshot -TargetTag $ApplyTag -Sync $Sync
 
         $installed = $false
+        $pkgEnd = if ($ApplyTag) { 65 } else { 96 }
         if ($ext -eq '.esd') {
             $cabDir = $null
             try {
-                $cabPath = ConvertFrom-LanguageEsdToCab -EsdPath $PackageFilePath -KeepCab:$KeepCab -Sync $Sync
+                $esdEnd = if ($ApplyTag) { 48 } else { 70 }
+                $cabPath = ConvertFrom-LanguageEsdToCab -EsdPath $PackageFilePath -KeepCab:$KeepCab -RangeStart 10 -RangeEnd $esdEnd -Sync $Sync
                 $cabDir = [System.IO.Path]::GetDirectoryName($cabPath)
-                $installed = Install-CabPackage -CabPath $cabPath -Sync $Sync
+                $installed = Install-CabPackage -CabPath $cabPath -RangeStart $esdEnd -RangeEnd $pkgEnd -Sync $Sync
             } finally {
                 if ($cabDir) { Remove-DirectoryForceWithAcl -DirPath $cabDir }
             }
         } elseif ($ext -eq '.cab') {
-            $installed = Install-CabPackage -CabPath $PackageFilePath -Sync $Sync
+            $installed = Install-CabPackage -CabPath $PackageFilePath -RangeStart 12 -RangeEnd $pkgEnd -Sync $Sync
         } elseif ($ext -eq '.appx' -or $ext -eq '.msix') {
+            Set-UiProgress -Sync $Sync -Status "Dang cai dat goi LXP cuc bo..." -Percent 20 -SoftMax $pkgEnd -Style 'Continuous'
             $installed = Install-AppxLxpPackage -PackagePath $PackageFilePath -Sync $Sync
+            Set-UiProgress -Sync $Sync -Percent $pkgEnd -Style 'Continuous'
             Write-AppLog "Da cai dat LXP cuc bo: $PackageFilePath" 'OK' $Sync
         } else {
             throw "Dinh dang file khong ho tro: $ext (chi ho tro .esd, .cab, .appx, .msix)"
@@ -2704,6 +2934,7 @@ function Invoke-LocalPackageJob {
 
         if ($installed -and $ApplyTag) {
             Apply-DisplayLanguageSettings -Tag $ApplyTag -RemoveOemConflicts $RemoveOem -EnableLangLock $EnableLangLock -KeepEnUsQwertyForVi $KeepEnUsQwertyForVi -Sync $Sync
+            Set-UiProgress -Sync $Sync -Status 'Dang kich hoat thanh ban phim (ctfmon)...' -Percent 99 -Style 'Continuous'
             Enable-KeyboardAndLangBar -Tag $ApplyTag -AddToList $false -Sync $Sync
             if ($null -ne $Sync) { $Sync.NeedsReboot = $true }
         }
@@ -3254,7 +3485,7 @@ namespace Savio.Ui
                     g.DrawPath(border, track);
                 }
 
-                // Crisp percentage readout in determinate mode
+                // Crisp percentage readout at EVERY value 1%..100%
                 if (!_isMarquee && !_isError && _value > 0)
                 {
                     string pctTxt = _value.ToString() + "%";
@@ -3263,20 +3494,31 @@ namespace Savio.Ui
                         SizeF sz = g.MeasureString(pctTxt, f);
                         float tx = (this.Width - sz.Width) * 0.5f;
                         float ty = (this.Height - sz.Height) * 0.5f;
-                        using (Brush shadow = new SolidBrush(Color.FromArgb(140, 15, 23, 42)))
-                        using (Brush fg = new SolidBrush(Color.White))
+                        if (_value >= 53)
                         {
-                            if (_value >= 52)
+                            using (Brush shadow = new SolidBrush(Color.FromArgb(150, 15, 23, 42)))
+                            using (Brush fg = new SolidBrush(Color.White))
                             {
                                 g.DrawString(pctTxt, f, shadow, tx + 0.8f, ty + 0.8f);
                                 g.DrawString(pctTxt, f, fg, tx, ty);
                             }
-                            else
+                        }
+                        else if (_value >= 45)
+                        {
+                            // Subtle frosted dark pill when rainbow tip crosses center text
+                            using (GraphicsPath badge = CreatePill(tx - 6f, 2f, sz.Width + 12f, this.Height - 4f))
+                            using (Brush badgeBg = new SolidBrush(Color.FromArgb(145, 15, 23, 42)))
+                            using (Brush fg = new SolidBrush(Color.White))
                             {
-                                using (Brush dark = new SolidBrush(Color.FromArgb(51, 65, 85)))
-                                {
-                                    g.DrawString(pctTxt, f, dark, tx, ty);
-                                }
+                                g.FillPath(badgeBg, badge);
+                                g.DrawString(pctTxt, f, fg, tx, ty);
+                            }
+                        }
+                        else
+                        {
+                            using (Brush dark = new SolidBrush(Color.FromArgb(30, 41, 59)))
+                            {
+                                g.DrawString(pctTxt, f, dark, tx, ty);
                             }
                         }
                     }
@@ -3380,8 +3622,8 @@ namespace Savio.Ui
             using (Font fSub = new Font("Segoe UI", 7.8f, FontStyle.Regular))
             using (Brush accent = new SolidBrush(Color.FromArgb(0, 103, 192)))
             using (Brush muted = new SolidBrush(Color.FromArgb(71, 85, 105)))
+            using (StringFormat sf = new StringFormat())
             {
-                StringFormat sf = new StringFormat();
                 sf.Trimming = StringTrimming.EllipsisCharacter;
                 sf.FormatFlags = StringFormatFlags.NoWrap;
                 RectangleF rTop = new RectangleF(rightX + 49f, pillY + 2f, rightW - 56f, 17f);
@@ -3944,6 +4186,7 @@ function Start-GuiApp {
         LogQueue        = New-Object System.Collections.Concurrent.ConcurrentQueue[string]
         StatusText      = T 'S\u1eb5n s\u00e0ng.'
         ProgressPercent = 0
+        SoftMaxPercent  = 0
         ProgressStyle   = 'Continuous'
         IsRunning       = $false
         Succeeded       = $false
@@ -4122,6 +4365,7 @@ function Start-GuiApp {
         $btnCancel.Enabled = $Busy
     }
 
+    $script:CreepTicks = 0
     $uiTimer = New-Object System.Windows.Forms.Timer
     $uiTimer.Interval = 120
     $uiTimer.Add_Tick({
@@ -4134,7 +4378,7 @@ function Start-GuiApp {
             $txtLog.AppendText($batch.ToString())
         }
 
-        if ($lblStatus.Text -ne $sync.StatusText) {
+        if (-not [string]::IsNullOrEmpty($sync.StatusText) -and $lblStatus.Text -ne $sync.StatusText) {
             $lblStatus.Text = $sync.StatusText
         }
 
@@ -4142,6 +4386,19 @@ function Start-GuiApp {
         $targetInterval = if ($sync.IsRunning) { 55 } else { 140 }
         if ($uiTimer.Interval -ne $targetInterval) { $uiTimer.Interval = $targetInterval }
         $flagBanner.IsActive = [bool]$sync.IsRunning
+
+        if ($sync.IsRunning) {
+            # Gentle smooth creep (+1% every ~1.6s up to SoftMaxPercent) during silent external calls (e.g. Install-Language, mcbuilder)
+            $script:CreepTicks++
+            if ($script:CreepTicks -ge 28) {
+                $script:CreepTicks = 0
+                if ([int]$sync.ProgressPercent -lt [int]$sync.SoftMaxPercent) {
+                    $sync.ProgressPercent = [int]$sync.ProgressPercent + 1
+                }
+            }
+        } else {
+            $script:CreepTicks = 0
+        }
 
         if ($sync.ProgressStyle -eq 'Marquee') {
             $prgBar.IsError = $false
@@ -4196,8 +4453,12 @@ function Start-GuiApp {
                 $prgBar.IsError = $false
                 $prgBar.IsMarquee = $false
                 $prgBar.Value = 100
+                $sync.ProgressPercent = 100
+                $sync.SoftMaxPercent = 100
                 $auditLine = if ($sync.AuditSummary) { (T " (\u0110i\u1ec3m \u0111\u1ed3ng b\u1ed9: $($sync.AuditSummary))") } else { '' }
-                $lblStatus.Text = (T 'Ho\u00e0n t\u1ea5t th\u00e0nh c\u00f4ng!') + $auditLine
+                $doneMsg = (T 'Ho\u00e0n t\u1ea5t th\u00e0nh c\u00f4ng!') + $auditLine
+                $sync.StatusText = $doneMsg
+                $lblStatus.Text = $doneMsg
                 if ($sync.NeedsReboot) {
                     $ans = [System.Windows.Forms.MessageBox]::Show(
                         ((T 'C\u00e0i \u0111\u1eb7t v\u00e0 \u00e1p d\u1ee5ng ng\u00f4n ng\u1eef ho\u00e0n t\u1ea5t!') + $auditLine + (T '\r\nB\u1ea1n n\u00ean KH\u1edeI \u0110\u1ed8NG L\u1ea0I m\u00e1y t\u00ednh ngay \u0111\u1ec3 giao di\u1ec7n m\u1edbi c\u00f3 hi\u1ec7u l\u1ef1c 100%.\r\n\r\nKh\u1edfi \u0111\u1ed9ng l\u1ea1i ngay b\u00e2y gi\u1edd?')),
@@ -4216,7 +4477,11 @@ function Start-GuiApp {
                 $prgBar.IsMarquee = $false
                 $prgBar.IsError = $true
                 $prgBar.Value = 0
-                $lblStatus.Text = T 'Qu\u00e1 tr\u00ecnh g\u1eb7p l\u1ed7i ho\u1eb7c b\u1ecb h\u1ee7y. Xem nh\u1eadt k\u00fd b\u00ean d\u01b0\u1edbi.'
+                $sync.ProgressPercent = 0
+                $sync.SoftMaxPercent = 0
+                $errMsg = T 'Qu\u00e1 tr\u00ecnh g\u1eb7p l\u1ed7i ho\u1eb7c b\u1ecb h\u1ee7y. Xem nh\u1eadt k\u00fd b\u00ean d\u01b0\u1edbi.'
+                $sync.StatusText = $errMsg
+                $lblStatus.Text = $errMsg
             }
         }
     })
@@ -4230,8 +4495,13 @@ function Start-GuiApp {
         $sync.NeedsReboot = $false
         $sync.AuditSummary = ''
         $sync.CancelRequested = $false
-        $sync.ProgressPercent = 0
-        $sync.ProgressStyle = 'Marquee'
+        $sync.ProgressPercent = 2
+        $sync.SoftMaxPercent = 6
+        $sync.ProgressStyle = 'Continuous'
+        $sync.StatusText = T '\u0110ang kh\u1edfi t\u1ea1o ti\u1ebfn tr\u00ecnh...'
+        $prgBar.IsError = $false
+        $prgBar.IsMarquee = $false
+        $prgBar.Value = 2
         & $setUiBusy $true
 
         $rs = [runspacefactory]::CreateRunspace()
@@ -4280,7 +4550,7 @@ $($script:NativeCSharpCode)
 '@
 "@
         $fnNames = @(
-            'T', 'Initialize-SavioFolders', 'Write-AppLog', 'Set-UiProgress',
+            'T', 'Initialize-SavioFolders', 'Write-AppLog', 'Set-UiProgress', 'Test-CancelRequested',
             'Resolve-LanguageMeta', 'Get-SystemArchNormalized', 'Ensure-NativeModuleLoaded',
             'Get-SystemLanguageState', 'Save-LanguageSnapshot', 'Get-WuStorePolicyWarnings',
             'Enter-WuUnpause', 'Exit-WuPauseRestore',
