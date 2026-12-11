@@ -28,7 +28,9 @@ param(
     [switch]$SkipOemCleanup,
     [switch]$SkipLangLock,
     [switch]$KeepCab,
-    [switch]$DisableWuUnpause
+    [switch]$DisableWuUnpause,
+    [switch]$PreferUupDump,
+    [switch]$DisableViQwerty
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,6 +40,7 @@ $script:RawUrl = 'https://raw.githubusercontent.com/milansavio/Savio/main/Change
 $script:WorkRoot = Join-Path $env:ProgramData 'Savio'
 $script:StagingRoot = Join-Path $script:WorkRoot 'Work'
 $script:LogDir = Join-Path $script:WorkRoot 'Logs'
+$script:BackupDir = Join-Path $script:WorkRoot 'Backups'
 $script:LogFile = Join-Path $script:LogDir 'ChangeLang.log'
 $script:PauseBackupFile = Join-Path $script:WorkRoot 'wu_pause_backup.json'
 $script:LangLockTaskName = 'Savio-LangLock'
@@ -81,6 +84,8 @@ if (-not (Test-IsAdmin)) {
         if ($SkipLangLock) { $argList += '-SkipLangLock' }
         if ($KeepCab) { $argList += '-KeepCab' }
         if ($DisableWuUnpause) { $argList += '-DisableWuUnpause' }
+        if ($PreferUupDump) { $argList += '-PreferUupDump' }
+        if ($DisableViQwerty) { $argList += '-DisableViQwerty' }
     } else {
         $cmd = "irm '$script:RawUrl' | iex"
         $argList += @('-Command', ('"' + $cmd + '"'))
@@ -105,7 +110,7 @@ function T {
 }
 
 function Initialize-SavioFolders {
-    foreach ($dir in @($script:WorkRoot, $script:StagingRoot, $script:LogDir)) {
+    foreach ($dir in @($script:WorkRoot, $script:StagingRoot, $script:LogDir, $script:BackupDir)) {
         if (-not (Test-Path -LiteralPath $dir)) {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
         }
@@ -684,6 +689,103 @@ function Get-SystemLanguageState {
     }
 }
 
+function Save-LanguageSnapshot {
+    param(
+        [string]$TargetTag = '',
+        [hashtable]$Sync = $null
+    )
+    try {
+        Initialize-SavioFolders
+        $stamp = (Get-Date).ToString('yyyyMMdd_HHmmss')
+        $snapName = "snap_${stamp}_$PID.json"
+        $snapPath = Join-Path $script:BackupDir $snapName
+
+        $cv = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+        $nls = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\Language' -ErrorAction SilentlyContinue
+        $mui = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\MUI\Settings' -ErrorAction SilentlyContinue
+        $desk = Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue
+        $intl = Get-ItemProperty -Path 'HKCU:\Control Panel\International' -ErrorAction SilentlyContinue
+        $cloud = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\SettingSync\Groups\Language' -ErrorAction SilentlyContinue
+
+        $userLangs = @()
+        try {
+            $userLangs = @(Get-WinUserLanguageList -ErrorAction SilentlyContinue | ForEach-Object {
+                [ordered]@{
+                    LanguageTag     = [string]$_.LanguageTag
+                    InputMethodTips = @($_.InputMethodTips)
+                }
+            })
+        } catch { }
+
+        $winOvr = $null
+        try { $o = Get-WinUILanguageOverride -ErrorAction SilentlyContinue; if ($o) { $winOvr = $o.Name } } catch { }
+        $sysPref = $null
+        try { if (Get-Command Get-SystemPreferredUILanguage -ErrorAction SilentlyContinue) { $sysPref = [string](Get-SystemPreferredUILanguage -ErrorAction SilentlyContinue) } } catch { }
+        $sysLoc = $null
+        try { $sl = Get-WinSystemLocale -ErrorAction SilentlyContinue; if ($sl) { $sysLoc = $sl.Name } } catch { }
+
+        $snapshot = [ordered]@{
+            CreatedAt             = (Get-Date).ToString('o')
+            TargetTag             = $TargetTag
+            ProductName           = [string]$cv.ProductName
+            EditionID             = [string]$cv.EditionID
+            Build                 = "$($cv.CurrentBuildNumber).$($cv.UBR)"
+            SystemPreferredUI     = $sysPref
+            WinUIOverride         = $winOvr
+            WinSystemLocale       = $sysLoc
+            UserLanguageList      = $userLangs
+            NlsInstallLanguage    = [string]$nls.InstallLanguage
+            NlsDefault            = [string]$nls.Default
+            NlsFallback           = [string]$nls.InstallLanguageFallback
+            MuiSettingsPreferred  = @($mui.PreferredUILanguages)
+            HkcuDesktopPreferred  = @($desk.PreferredUILanguages)
+            HkcuDesktopPending    = @($desk.PreferredUILanguagesPending)
+            HkcuLocaleName        = [string]$intl.LocaleName
+            CloudLangSyncEnabled  = $cloud.Enabled
+        }
+
+        $json = $snapshot | ConvertTo-Json -Depth 5
+        [System.IO.File]::WriteAllText($snapPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+        Write-AppLog "[Backup] Da tao snapshot cau hinh ngon ngu: $snapName" 'OK' $Sync
+        return $snapPath
+    } catch {
+        Write-AppLog "[Backup] Khong tao duoc snapshot: $($_.Exception.Message)" 'WARN' $Sync
+        return $null
+    }
+}
+
+function Get-WuStorePolicyWarnings {
+    $warnings = New-Object System.Collections.Generic.List[string]
+    try {
+        $wuPol = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' -ErrorAction SilentlyContinue
+        if ($wuPol) {
+            if ($wuPol.DoNotConnectToWindowsUpdateInternetLocations -eq 1) {
+                $warnings.Add('Policy DoNotConnectToWindowsUpdateInternetLocations=1 (chan ket noi Windows Update Internet)')
+            }
+            if ($wuPol.DisableWindowsUpdateAccess -eq 1) {
+                $warnings.Add('Policy DisableWindowsUpdateAccess=1 (vo hieu hoa Windows Update)')
+            }
+            if ($wuPol.WUServer) {
+                $warnings.Add("Policy WUServer=$($wuPol.WUServer) (tro ve may chu WSUS noi bo)")
+            }
+        }
+        $wuAu = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue
+        if ($wuAu -and $wuAu.UseWUServer -eq 1) {
+            $warnings.Add('Policy AU\UseWUServer=1 (may dang dung WSUS - Install-Language/FOD tu MS co the bi chan)')
+        }
+        $stPol = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\WindowsStore' -ErrorAction SilentlyContinue
+        if ($stPol) {
+            if ($stPol.RemoveWindowsStore -eq 1) {
+                $warnings.Add('Policy RemoveWindowsStore=1 (Microsoft Store bi chan boi Group Policy)')
+            }
+            if ($stPol.AutoDownload -eq 2) {
+                $warnings.Add('Policy WindowsStore\AutoDownload=2 (tat tu dong cap nhat goi Store)')
+            }
+        }
+    } catch { }
+    return @($warnings.ToArray())
+}
+
 function Enter-WuUnpause {
     param([hashtable]$Sync = $null)
     $wuKey = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
@@ -716,18 +818,29 @@ function Enter-WuUnpause {
     Initialize-SavioFolders
     ($state | ConvertTo-Json -Depth 4) | Set-Content -Path $script:PauseBackupFile -Encoding Ascii
 
+    $polWarns = Get-WuStorePolicyWarnings
+    foreach ($pw in $polWarns) {
+        Write-AppLog "[Policy] Phat hien chinh sach chan WU/Store: $pw" 'WARN' $Sync
+    }
+
     if ($state.WasPaused) {
-        Write-AppLog 'Windows Update dang Pause - tam mo de tai goi ngon ngu...' 'INFO' $Sync
+        Write-AppLog 'Windows Update dang Pause - tam mo va khoi dong lai wuauserv de tai goi ngon ngu...' 'INFO' $Sync
         foreach ($n in $names) {
             Remove-ItemProperty -Path $wuKey -Name $n -ErrorAction SilentlyContinue
         }
     }
 
-    # Ensure wuauserv can start if not disabled permanently
+    # Restart wuauserv if pause keys were cleared (flushes cached pause state), or start it if stopped
     try {
         $svc = Get-Service -Name 'wuauserv' -ErrorAction SilentlyContinue
-        if ($svc -and $svc.Status -ne 'Running' -and $svc.StartType -ne 'Disabled') {
-            Start-Service -Name 'wuauserv' -ErrorAction SilentlyContinue
+        if ($svc) {
+            if ($svc.StartType -eq 'Disabled') {
+                Write-AppLog 'Dich vu Windows Update (wuauserv) dang bi Disabled - kenh Windows Update co the khong hoat dong.' 'WARN' $Sync
+            } elseif ($state.WasPaused -and $svc.Status -eq 'Running') {
+                Restart-Service -Name 'wuauserv' -Force -ErrorAction SilentlyContinue
+            } elseif ($svc.Status -ne 'Running') {
+                Start-Service -Name 'wuauserv' -ErrorAction SilentlyContinue
+            }
         }
     } catch { }
 
@@ -1092,37 +1205,141 @@ function Find-WingetExe {
     return $null
 }
 
+function Get-WingetOutputSummary {
+    param([string]$StdOut, [string]$StdErr)
+    $combined = @($StdOut, $StdErr) -join "`n"
+    if ([string]::IsNullOrWhiteSpace($combined)) { return '' }
+    # Strip ANSI escape sequences and spinner-only lines
+    $clean = [regex]::Replace($combined, '\x1B\[[0-9;?]*[A-Za-z]', '')
+    $lines = @($clean -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object {
+        $_ -ne '' -and $_ -notmatch '^[\-\|\\/\s\.\u2580-\u259F\u2800-\u28FF]+$'
+    })
+    if ($lines.Count -eq 0) { return '' }
+    $picked = @($lines | Where-Object { $_ -match '(?i)error|fail|cert|0x|not found|denied|unable|block|already|success|install' } | Select-Object -Last 3)
+    if ($picked.Count -eq 0) { $picked = @($lines | Select-Object -Last 3) }
+    $text = ($picked -join ' | ')
+    if ($text.Length -gt 280) { $text = $text.Substring(0, 280) + '...' }
+    return $text
+}
+
+function Get-WingetBypassPinningState {
+    param([string]$WingetPath)
+    try {
+        $p = Invoke-CapturedProcess -FilePath $WingetPath -Arguments 'settings export' -TimeoutMs 15000
+        if ($p.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($p.StdOut)) {
+            $jsonStart = $p.StdOut.IndexOf('{')
+            if ($jsonStart -ge 0) {
+                $obj = $p.StdOut.Substring($jsonStart) | ConvertFrom-Json
+                if ($null -ne $obj.adminSettings -and $null -ne $obj.adminSettings.PSObject.Properties['BypassCertificatePinningForMicrosoftStore']) {
+                    return [bool]$obj.adminSettings.BypassCertificatePinningForMicrosoftStore
+                }
+            }
+        }
+    } catch { }
+    return $null
+}
+
+function Install-AppxLxpPackage {
+    param(
+        [string]$PackagePath,
+        [string]$Label = '',
+        [hashtable]$Sync = $null
+    )
+    if (-not $Label) { $Label = [System.IO.Path]::GetFileName($PackagePath) }
+    $provOk = $false
+    $userOk = $false
+
+    Write-AppLog "[LXP 1/2] Dang nap Provisioned LXP cho toan bo nguoi dung ($Label)..." 'INFO' $Sync
+    try {
+        Add-AppxProvisionedPackage -Online -PackagePath $PackagePath -SkipLicense -ErrorAction Stop | Out-Null
+        $provOk = $true
+        Write-AppLog "[LXP 1/2] Add-AppxProvisionedPackage thanh cong." 'OK' $Sync
+    } catch {
+        Write-AppLog "[LXP 1/2] Add-AppxProvisionedPackage bo qua ($($_.Exception.Message)); tiep tuc dang ky cho user hien tai..." 'WARN' $Sync
+    }
+
+    Write-AppLog "[LXP 2/2] Dang dang ky LXP cho tai khoan hien tai ($Label)..." 'INFO' $Sync
+    try {
+        Add-AppxPackage -Path $PackagePath -ErrorAction Stop
+        $userOk = $true
+        Write-AppLog "[LXP 2/2] Add-AppxPackage thanh cong." 'OK' $Sync
+    } catch {
+        if (-not $provOk) { throw $_ }
+        Write-AppLog "[LXP 2/2] Add-AppxPackage canh bao (goi da duoc Provisioned): $($_.Exception.Message)" 'WARN' $Sync
+    }
+    return ($provOk -or $userOk)
+}
+
 function Install-FromWindowsUpdate {
     param(
         [string]$Tag,
         [ValidateSet('Full', 'Display', 'Keyboard')]
         [string]$Mode,
+        [int]$InstallLangTimeoutSec = 180,
+        [switch]$SkipDisplayInstall,
         [hashtable]$Sync = $null
     )
     Write-AppLog "Thu tai va cai $Tag tu Windows Update..." 'INFO' $Sync
     Set-UiProgress -Sync $Sync -Status "Dang cai dat $Tag tu Windows Update..." -Style 'Marquee'
 
     if ($Mode -eq 'Full' -or $Mode -eq 'Keyboard') {
-        try {
-            $capName = "Language.Basic~~~$Tag~~~0.0.1.0"
-            Add-WindowsCapability -Online -Name $capName -ErrorAction Stop | Out-Null
-            Write-AppLog "Da cai dat Language.Basic ($Tag) qua Windows Update." 'OK' $Sync
-        } catch {
-            Write-AppLog "Add-WindowsCapability ($Tag) khong thanh cong: $($_.Exception.Message)" 'WARN' $Sync
+        # Batch Basic + missing CJK/Thai font capability in a single DISM CBS session when applicable
+        $capsToAdd = New-Object System.Collections.Generic.List[string]
+        if (-not (Test-BasicCapabilityInstalled -Tag $Tag)) {
+            $capsToAdd.Add("Language.Basic~~~$Tag~~~0.0.1.0")
+        }
+        if ($Mode -eq 'Full') {
+            $fontCapMap = @{
+                'ko-kr' = 'Language.Fonts.Kore~~~und-KORE~0.0.1.0'
+                'ja-jp' = 'Language.Fonts.Jpan~~~und-JPAN~0.0.1.0'
+                'zh-cn' = 'Language.Fonts.Hans~~~und-HANS~0.0.1.0'
+                'zh-tw' = 'Language.Fonts.Hant~~~und-HANT~0.0.1.0'
+                'th-th' = 'Language.Fonts.Thai~~~und-THAI~0.0.1.0'
+            }
+            $fontCap = $fontCapMap[$Tag.ToLowerInvariant()]
+            if ($fontCap) {
+                try {
+                    $fc = Get-WindowsCapability -Online -Name $fontCap -ErrorAction SilentlyContinue
+                    if ($fc -and $fc.State -eq 'NotPresent') { $capsToAdd.Add($fontCap) }
+                } catch { }
+            }
+        }
+
+        if ($capsToAdd.Count -gt 1) {
+            try {
+                Write-AppLog "[DISM Batch] Dang nap gop $($capsToAdd.Count) capability ($($capsToAdd -join ', ')) trong 1 phien CBS..." 'INFO' $Sync
+                $dismArgs = '/Online /Add-Capability ' + (($capsToAdd | ForEach-Object { "/CapabilityName:$_" }) -join ' ')
+                $dr = Invoke-CapturedProcess -FilePath 'dism.exe' -Arguments $dismArgs -TimeoutMs 180000
+                if ($dr.ExitCode -eq 0 -or $dr.ExitCode -eq 3010) {
+                    Write-AppLog "[DISM Batch] Da cai dat xong $($capsToAdd.Count) capability cho $Tag." 'OK' $Sync
+                } else {
+                    Write-AppLog "[DISM Batch] Tra ve ma $($dr.ExitCode), thu cai le Language.Basic..." 'WARN' $Sync
+                    Add-WindowsCapability -Online -Name "Language.Basic~~~$Tag~~~0.0.1.0" -ErrorAction Stop | Out-Null
+                    Write-AppLog "Da cai dat Language.Basic ($Tag) qua Windows Update." 'OK' $Sync
+                }
+            } catch {
+                Write-AppLog "Cai dat capability ($Tag) khong thanh cong: $($_.Exception.Message)" 'WARN' $Sync
+            }
+        } elseif ($capsToAdd.Count -eq 1) {
+            try {
+                Add-WindowsCapability -Online -Name $capsToAdd[0] -ErrorAction Stop | Out-Null
+                Write-AppLog "Da cai dat $($capsToAdd[0]) qua Windows Update." 'OK' $Sync
+            } catch {
+                Write-AppLog "Add-WindowsCapability ($Tag) khong thanh cong: $($_.Exception.Message)" 'WARN' $Sync
+            }
         }
     }
 
-    if ($Mode -eq 'Full' -or $Mode -eq 'Display') {
+    if (-not $SkipDisplayInstall -and ($Mode -eq 'Full' -or $Mode -eq 'Display')) {
         if (Get-Command 'Install-Language' -ErrorAction SilentlyContinue) {
             try {
-                # Always pass -ExcludeFeatures (Language.Basic is already installed above) and cap timeout at 180s
-                # so broken Store/WU (e.g. 0x80073CF1) does not stall for 15-20 minutes before UUPDump fallback.
+                $timeoutMs = [Math]::Max(30, $InstallLangTimeoutSec) * 1000
                 $psExe = Join-Path $PSHOME 'powershell.exe'
                 if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
                 $ilCmd = "Install-Language -Language '$Tag' -ExcludeFeatures -ErrorAction Stop | Out-Null"
                 $encIl = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($ilCmd))
-                Write-AppLog "Dang goi Install-Language ($Tag -ExcludeFeatures, gioi han cho 180s)..." 'INFO' $Sync
-                $resIl = Invoke-CapturedProcess -FilePath $psExe -Arguments "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encIl" -TimeoutMs 180000
+                Write-AppLog "Dang goi Install-Language ($Tag -ExcludeFeatures, gioi han cho ${InstallLangTimeoutSec}s)..." 'INFO' $Sync
+                $resIl = Invoke-CapturedProcess -FilePath $psExe -Arguments "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encIl" -TimeoutMs $timeoutMs
                 if ($resIl.ExitCode -eq 0) {
                     Write-AppLog "Install-Language ($Tag) hoan tat." 'OK' $Sync
                 } else {
@@ -1154,14 +1371,49 @@ function Install-FromMicrosoftStore {
 
     Write-AppLog "Thu cai goi LXP $Tag tu Microsoft Store qua winget ($($meta.StoreId))..." 'INFO' $Sync
     Set-UiProgress -Sync $Sync -Status "Dang tai LXP $Tag tu Microsoft Store (winget)..." -Style 'Marquee'
+    $wgArgs = "install --id $($meta.StoreId) --exact --source msstore --accept-package-agreements --accept-source-agreements --disable-interactivity"
+    $bypassToggled = $false
     try {
-        $wgArgs = "install --id $($meta.StoreId) --exact --source msstore --accept-package-agreements --accept-source-agreements --disable-interactivity"
         $p = Invoke-CapturedProcess -FilePath $winget -Arguments $wgArgs -TimeoutMs 300000
         if ($p.ExitCode -ne 0) {
-            Write-AppLog "winget tra ve ma $($p.ExitCode)." 'WARN' $Sync
+            $summary = Get-WingetOutputSummary -StdOut $p.StdOut -StdErr $p.StdErr
+            $hexCode = ('0x{0:X8}' -f ($p.ExitCode -band 0xFFFFFFFFL))
+            Write-AppLog "winget tra ve ma $($p.ExitCode) ($hexCode)$(if ($summary) { ": $summary" })." 'WARN' $Sync
+
+            # Auto-handle 0x8A15005E (-1978335138: certificate pinning mismatch on OEM/outdated App Installer or AV SSL proxy)
+            $isCertPinErr = ($p.ExitCode -eq -1978335138) -or ($summary -match '(?i)certificate|0x8a15005e')
+            if ($isCertPinErr) {
+                $prevBypass = Get-WingetBypassPinningState -WingetPath $winget
+                if ($prevBypass -eq $false -or $null -eq $prevBypass) {
+                    Write-AppLog 'Phat hien loi chung chi Store (0x8A15005E) -> tam bat BypassCertificatePinningForMicrosoftStore va thu lai...' 'INFO' $Sync
+                    $en = Invoke-CapturedProcess -FilePath $winget -Arguments 'settings --enable BypassCertificatePinningForMicrosoftStore' -TimeoutMs 15000
+                    if ($en.ExitCode -eq 0) {
+                        $bypassToggled = ($prevBypass -eq $false)
+                        $p2 = Invoke-CapturedProcess -FilePath $winget -Arguments $wgArgs -TimeoutMs 300000
+                        if ($p2.ExitCode -eq 0) {
+                            Write-AppLog "winget cai thanh cong LXP $Tag sau khi bo qua kiem tra ghim chung chi." 'OK' $Sync
+                        } else {
+                            $sum2 = Get-WingetOutputSummary -StdOut $p2.StdOut -StdErr $p2.StdErr
+                            $hex2 = ('0x{0:X8}' -f ($p2.ExitCode -band 0xFFFFFFFFL))
+                            Write-AppLog "winget thu lai van tra ve ma $($p2.ExitCode) ($hex2)$(if ($sum2) { ": $sum2" })." 'WARN' $Sync
+                        }
+                    } else {
+                        Write-AppLog "Khong bat duoc BypassCertificatePinningForMicrosoftStore (winget ban cu? Exit=$($en.ExitCode))." 'WARN' $Sync
+                    }
+                }
+            }
+        } else {
+            Write-AppLog "winget cai dat LXP $Tag tu Microsoft Store thanh cong." 'OK' $Sync
         }
     } catch {
         Write-AppLog "winget gap loi: $($_.Exception.Message)" 'WARN' $Sync
+    } finally {
+        if ($bypassToggled) {
+            try {
+                $null = Invoke-CapturedProcess -FilePath $winget -Arguments 'settings --disable BypassCertificatePinningForMicrosoftStore' -TimeoutMs 15000
+                Write-AppLog 'Da khoi phuc cai dat BypassCertificatePinningForMicrosoftStore ve trang thai ban dau.' 'INFO' $Sync
+            } catch { }
+        }
     }
     return (Test-DisplayPackInstalled -Tag $Tag)
 }
@@ -1326,9 +1578,7 @@ function Install-FromUupDump {
                     $lxpPath = Join-Path $script:StagingRoot $lxpName
                     try {
                         Invoke-FastFileDownload -Url $entry.url -OutFile $lxpPath -ExpectedSha256 $entry.sha256 -Label $lxpName -Sync $Sync
-                        Write-AppLog "Dang cai dat goi LXP $lxpName..." 'INFO' $Sync
-                        Add-AppxPackage -Path $lxpPath -ErrorAction Stop
-                        try { Add-AppxProvisionedPackage -Online -PackagePath $lxpPath -SkipLicense -ErrorAction SilentlyContinue | Out-Null } catch { }
+                        $null = Install-AppxLxpPackage -PackagePath $lxpPath -Label $lxpName -Sync $Sync
                         if (Test-DisplayPackInstalled -Tag $normTag) {
                             $installedDisplay = $true
                             Write-AppLog "Da cai dat thanh cong $lxpName." 'OK' $Sync
@@ -1401,16 +1651,24 @@ function Ensure-TargetLanguageInstalled {
         [ValidateSet('Full', 'Display', 'Keyboard')]
         [string]$Mode,
         [switch]$KeepCab,
+        [switch]$PreferUupFast,
         [hashtable]$Sync = $null
     )
     $meta = Resolve-LanguageMeta -Tag $Tag
     $normTag = $meta.Tag
 
+    $isHomeSl = $false
+    try {
+        $cvEd = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+        $isHomeSl = ($cvEd.EditionID -match 'SingleLanguage') -or ($cvEd.ProductName -match 'Single Language')
+    } catch { }
+
     # Pre-check: For LIP display languages (vi-VN, hi-IN, id-ID), en-US MUST be installed as base MUI!
     if ($Mode -ne 'Keyboard' -and $meta.IsLip) {
         if (-not (Test-FullMuiInstalled -Tag 'en-US')) {
             Write-AppLog "Ngon ngu $normTag la dang LIP, can goi goc en-US (Full MUI) truoc. Dang kiem tra & cai en-US..." 'WARN' $Sync
-            Install-FromWindowsUpdate -Tag 'en-US' -Mode 'Display' -Sync $Sync
+            $enTimeout = if ($isHomeSl) { 60 } else { 150 }
+            Install-FromWindowsUpdate -Tag 'en-US' -Mode 'Display' -InstallLangTimeoutSec $enTimeout -Sync $Sync
             if (-not (Test-FullMuiInstalled -Tag 'en-US')) {
                 $null = Install-FromUupDump -Tag 'en-US' -Mode 'Display' -KeepCab:$KeepCab -Sync $Sync
             }
@@ -1434,13 +1692,33 @@ function Ensure-TargetLanguageInstalled {
         return $true
     }
 
-    # Tier 1: Windows Update
-    Install-FromWindowsUpdate -Tag $normTag -Mode $Mode -Sync $Sync
+    # Fast Path for Home Single Language Full-MUI (or explicit -PreferUupFast):
+    # Grab fast Language.Basic capability via WU (~1-5s), skip slow Install-Language stall, go straight to UUPDump + ESD->CAB!
+    if ($PreferUupFast -and $Mode -ne 'Keyboard') {
+        Write-AppLog "Che do uu tien nhanh UUPDump duoc bat cho $normTag (bo qua cho Install-Language tren Windows Update)." 'INFO' $Sync
+        if ($Mode -eq 'Full' -and -not (Test-BasicCapabilityInstalled -Tag $normTag)) {
+            Install-FromWindowsUpdate -Tag $normTag -Mode 'Full' -SkipDisplayInstall -Sync $Sync
+        }
+        $null = Install-FromUupDump -Tag $normTag -Mode $Mode -KeepCab:$KeepCab -Sync $Sync
+        if (Test-DisplayPackInstalled -Tag $normTag) {
+            return $true
+        }
+        Write-AppLog "UUPDump chua cai duoc $normTag - chuyen ve du phong Microsoft Store & Windows Update..." 'WARN' $Sync
+        $null = Install-FromMicrosoftStore -Tag $normTag -Sync $Sync
+        if (-not (Test-DisplayPackInstalled -Tag $normTag)) {
+            Install-FromWindowsUpdate -Tag $normTag -Mode $Mode -InstallLangTimeoutSec 90 -Sync $Sync
+        }
+        return (Test-DisplayPackInstalled -Tag $normTag)
+    }
+
+    # Standard Tier 1: Windows Update (use shorter 60s timeout on Home SL Full-MUI where Install-Language frequently rejects CoreSingleLanguage)
+    $wuTimeout = if ($isHomeSl -and (-not $meta.IsLip)) { 60 } else { 180 }
+    Install-FromWindowsUpdate -Tag $normTag -Mode $Mode -InstallLangTimeoutSec $wuTimeout -Sync $Sync
     if ($Mode -eq 'Keyboard' -and (Test-BasicCapabilityInstalled -Tag $normTag)) { return $true }
     if ($Mode -eq 'Display' -and (Test-DisplayPackInstalled -Tag $normTag)) { return $true }
     if ($Mode -eq 'Full' -and (Test-DisplayPackInstalled -Tag $normTag) -and (Test-BasicCapabilityInstalled -Tag $normTag)) { return $true }
 
-    # Tier 2: Microsoft Store via winget (for Display LXP)
+    # Tier 2: Microsoft Store via winget (for Display LXP, with automatic 0x8A15005E certificate bypass)
     if ($Mode -ne 'Keyboard' -and -not (Test-DisplayPackInstalled -Tag $normTag)) {
         $null = Install-FromMicrosoftStore -Tag $normTag -Sync $Sync
     }
@@ -1560,6 +1838,7 @@ function Set-LangLockTask {
         [string]$HexId,
         [bool]$IsLip,
         [bool]$Enable,
+        [bool]$KeepEnUsQwertyForVi = $false,
         [hashtable]$Sync = $null
     )
     if (-not $Enable) {
@@ -1574,12 +1853,14 @@ function Set-LangLockTask {
     Initialize-SavioFolders
     $installHex = if ($IsLip) { '0409' } else { $HexId }
     $langListItems = if ($IsLip -and ($TargetTag -ine 'en-US')) { "'$TargetTag', 'en-US'" } else { "'$TargetTag'" }
+    $useViQwerty = ($KeepEnUsQwertyForVi -and ($TargetTag -ieq 'vi-VN'))
 
     $lockContent = @"
 `$ErrorActionPreference = 'SilentlyContinue'
 `$Target = '$TargetTag'
 `$DefaultHex = '$HexId'
 `$InstallHex = '$installHex'
+`$UseViQwerty = `$$useViQwerty
 `$LogPath = '$($script:WorkRoot)\LangLock.log'
 
 Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\Language' -Name 'InstallLanguage' -Value `$InstallHex -Type String -Force
@@ -1599,6 +1880,10 @@ Set-WinUILanguageOverride -Language `$Target | Out-Null
 `$baseRoot = (`$Target -split '-')[0].ToLowerInvariant()
 `$existing = @(Get-WinUserLanguageList | ForEach-Object { `$_.LanguageTag })
 `$newOrder = New-WinUserLanguageList -Language `$Target
+if (`$UseViQwerty -and `$newOrder.Count -gt 0) {
+    `$newOrder[0].InputMethodTips.Clear()
+    `$newOrder[0].InputMethodTips.Add('0409:00000409')
+}
 foreach (`$item in @($langListItems)) {
     if (`$item -ine `$Target -and -not (`$newOrder.LanguageTag -contains `$item)) {
         `$newOrder.Add(`$item)
@@ -1611,7 +1896,7 @@ foreach (`$old in `$existing) {
 }
 Set-WinUserLanguageList -LanguageList `$newOrder -Force | Out-Null
 
-Add-Content -Path `$LogPath -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + " LangLock applied `$Target (Default=`$DefaultHex, Install=`$InstallHex)")
+Add-Content -Path `$LogPath -Value ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + " LangLock applied `$Target (Default=`$DefaultHex, Install=`$InstallHex, ViQwerty=`$UseViQwerty)")
 "@
     [System.IO.File]::WriteAllText($script:LangLockScript, $lockContent, (New-Object System.Text.UTF8Encoding($false)))
 
@@ -1647,11 +1932,13 @@ function Set-UserPreferredLanguageFirst {
     param(
         [string]$TargetTag,
         [bool]$KeepEnUsSecond,
+        [bool]$KeepEnUsQwertyForVi = $false,
         [hashtable]$Sync = $null
     )
     $meta = Resolve-LanguageMeta -Tag $TargetTag
     $normTag = $meta.Tag
     $baseRoot = ($normTag -split '-')[0].ToLowerInvariant()
+    $useViQwerty = ($KeepEnUsQwertyForVi -and ($normTag -ieq 'vi-VN'))
 
     # Build deduplicated ordered list of language tags (target at index 0)
     $existingTags = @()
@@ -1676,6 +1963,10 @@ function Set-UserPreferredLanguageFirst {
     # Layer 1: Native Set-WinUserLanguageList in current STA thread
     try {
         $newList = New-WinUserLanguageList -Language $orderedTags[0]
+        if ($useViQwerty -and $newList.Count -gt 0) {
+            $newList[0].InputMethodTips.Clear()
+            $newList[0].InputMethodTips.Add('0409:00000409')
+        }
         for ($i = 1; $i -lt $orderedTags.Count; $i++) {
             $newList.Add($orderedTags[$i])
         }
@@ -1687,7 +1978,8 @@ function Set-UserPreferredLanguageFirst {
     $verify1 = @()
     try { $verify1 = @(Get-WinUserLanguageList -ErrorAction SilentlyContinue | ForEach-Object { $_.LanguageTag }) } catch { }
     if ($verify1.Count -gt 0 -and (Test-LanguageTagMatch -Actual $verify1[0] -Target $normTag)) {
-        Write-AppLog "Da dat $normTag len dau Preferred Languages (UserList: $($verify1 -join ', '))." 'OK' $Sync
+        $kbNote = if ($useViQwerty) { ' | Ban phim: EN-US QWERTY (UniKey)' } else { '' }
+        Write-AppLog "Da dat $normTag len dau Preferred Languages (UserList: $($verify1 -join ', ')$kbNote)." 'OK' $Sync
         return $true
     }
 
@@ -1696,10 +1988,12 @@ function Set-UserPreferredLanguageFirst {
         $psExe = Join-Path $PSHOME 'powershell.exe'
         if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
         $tagLiterals = ($orderedTags | ForEach-Object { "'$_'" }) -join ', '
+        $viKbSnippet = if ($useViQwerty) { "`$list[0].InputMethodTips.Clear(); `$list[0].InputMethodTips.Add('0409:00000409')" } else { '' }
         $staCmd = @"
 `$ErrorActionPreference = 'Stop'
 `$tags = @($tagLiterals)
 `$list = New-WinUserLanguageList -Language `$tags[0]
+$viKbSnippet
 for (`$i = 1; `$i -lt `$tags.Count; `$i++) { `$list.Add(`$tags[`$i]) }
 Set-WinUserLanguageList -LanguageList `$list -Force
 "@
@@ -1726,12 +2020,27 @@ Set-WinUserLanguageList -LanguageList `$list -Force
         Set-SafeRegistryValue $upKey 'Languages' 'MultiString' ([string[]]$orderedTags.ToArray())
         $langSub = Join-Path $upKey $normTag
         if (-not (Test-Path -LiteralPath $langSub)) { New-Item -Path $langSub -Force | Out-Null }
-        $sampleObj = (New-WinUserLanguageList -Language $normTag)[0]
-        if ($sampleObj -and $sampleObj.InputMethodTips) {
-            $idxTip = 1
-            foreach ($tip in $sampleObj.InputMethodTips) {
-                Set-SafeRegistryValue $langSub $tip 'DWord' $idxTip
-                $idxTip++
+        if ($useViQwerty) {
+            # Clear existing Vietnamese TIP values and bind EN-US QWERTY (0409:00000409)
+            try {
+                $existingProps = Get-ItemProperty -Path $langSub -ErrorAction SilentlyContinue
+                if ($existingProps) {
+                    foreach ($pr in $existingProps.PSObject.Properties) {
+                        if ($pr.Name -match '^[0-9A-Fa-f]{4}:') {
+                            Remove-ItemProperty -Path $langSub -Name $pr.Name -ErrorAction SilentlyContinue
+                        }
+                    }
+                }
+            } catch { }
+            Set-SafeRegistryValue $langSub '0409:00000409' 'DWord' 1
+        } else {
+            $sampleObj = (New-WinUserLanguageList -Language $normTag)[0]
+            if ($sampleObj -and $sampleObj.InputMethodTips) {
+                $idxTip = 1
+                foreach ($tip in $sampleObj.InputMethodTips) {
+                    Set-SafeRegistryValue $langSub $tip 'DWord' $idxTip
+                    $idxTip++
+                }
             }
         }
     } catch {
@@ -1753,14 +2062,17 @@ function Register-PostRebootFinalizeTask {
         [string]$TargetTag,
         [string]$HexId,
         [bool]$IsLip,
+        [bool]$KeepEnUsQwertyForVi = $false,
         [hashtable]$Sync = $null
     )
     Initialize-SavioFolders
     $keepEn = ($IsLip -and ($TargetTag -ine 'en-US'))
+    $useViQwerty = ($KeepEnUsQwertyForVi -and ($TargetTag -ieq 'vi-VN'))
     $finContent = @"
 `$ErrorActionPreference = 'SilentlyContinue'
 `$Target = '$TargetTag'
 `$KeepEn = `$$keepEn
+`$UseViQwerty = `$$useViQwerty
 `$LogPath = '$($script:LogFile)'
 
 function Write-FinLog([string]`$m) {
@@ -1781,6 +2093,10 @@ try {
     `$baseRoot = (`$Target -split '-')[0].ToLowerInvariant()
     `$existing = @(Get-WinUserLanguageList | ForEach-Object { `$_.LanguageTag })
     `$newList = New-WinUserLanguageList -Language `$Target
+    if (`$UseViQwerty -and `$newList.Count -gt 0) {
+        `$newList[0].InputMethodTips.Clear()
+        `$newList[0].InputMethodTips.Add('0409:00000409')
+    }
     if (`$KeepEn -and -not (`$newList.LanguageTag -contains 'en-US')) { `$newList.Add('en-US') }
     foreach (`$old in `$existing) {
         if (`$old -ine `$Target -and `$old.ToLowerInvariant() -ne `$baseRoot -and -not (`$newList.LanguageTag -contains `$old)) {
@@ -1806,8 +2122,11 @@ try {
             Remove-Item -LiteralPath (Join-Path `$cpBase 'TempState') -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+    Remove-Item -Path 'HKCU:\Software\Classes\Local Settings\MuiCache' -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path 'HKCU:\Software\Classes\Local Settings\MrtCache' -Recurse -Force -ErrorAction SilentlyContinue
 } catch { }
 
+try { Start-Process -FilePath (Join-Path `$env:SystemRoot 'System32\mcbuilder.exe') -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue } catch { }
 try { Start-ScheduledTask -TaskPath '\Microsoft\Windows\LanguageComponentsInstaller\' -TaskName 'ReconcileLanguageResources' -ErrorAction SilentlyContinue } catch { }
 
 # One-shot self-cleanup
@@ -1833,11 +2152,114 @@ Remove-Item -LiteralPath '$($script:FinalizeScript)' -Force -ErrorAction Silentl
     }
 }
 
+function Sync-BootLocale {
+    param(
+        [string]$TargetTag,
+        [hashtable]$Sync = $null
+    )
+    $meta = Resolve-LanguageMeta -Tag $TargetTag
+    # LIP languages (like vi-VN) do NOT have bootmgr .mui files; always use base Full MUI (en-US) for BCD!
+    $bcdLocale = $null
+    if ($meta.IsLip) {
+        if (Test-FullMuiInstalled -Tag 'en-US') { $bcdLocale = 'en-US' }
+    } elseif (Test-FullMuiInstalled -Tag $meta.Tag) {
+        $bcdLocale = $meta.Tag
+    } elseif (Test-FullMuiInstalled -Tag 'en-US') {
+        $bcdLocale = 'en-US'
+    }
+    if (-not $bcdLocale) { return }
+
+    $bcdedit = Join-Path $env:SystemRoot 'System32\bcdedit.exe'
+    $bcdboot = Join-Path $env:SystemRoot 'System32\bcdboot.exe'
+    if (-not (Test-Path -LiteralPath $bcdedit)) { return }
+
+    try {
+        $updated = New-Object System.Collections.Generic.List[string]
+        foreach ($entryId in @('{bootmgr}', '{current}', '{default}')) {
+            try {
+                $r = Invoke-CapturedProcess -FilePath $bcdedit -Arguments "/set $entryId locale $bcdLocale" -TimeoutMs 15000
+                if ($r.ExitCode -eq 0) { $updated.Add($entryId) }
+            } catch { }
+        }
+        if ($updated.Count -gt 0) {
+            Write-AppLog "[BCD] Da dat locale $bcdLocale cho: $($updated -join ', ')." 'INFO' $Sync
+        }
+        if (Test-Path -LiteralPath $bcdboot) {
+            # /d preserves existing UEFI boot order so dual-boot or firmware boot order is never altered
+            $bb = Invoke-CapturedProcess -FilePath $bcdboot -Arguments "`"$env:SystemRoot`" /l $bcdLocale /d" -TimeoutMs 25000
+            if ($bb.ExitCode -eq 0) {
+                Write-AppLog "[BCD] bcdboot /l $bcdLocale /d OK (dong bo .mui ra phan vung boot, giu nguyen thu tu UEFI)." 'OK' $Sync
+            } else {
+                Write-AppLog "[BCD] bcdboot bo qua (ExitCode=$($bb.ExitCode))." 'WARN' $Sync
+            }
+        }
+    } catch {
+        Write-AppLog "[BCD] Khong dong bo duoc boot locale: $($_.Exception.Message)" 'WARN' $Sync
+    }
+}
+
+function Get-LanguageSyncAudit {
+    param(
+        [string]$TargetTag,
+        $State = $null
+    )
+    $meta = Resolve-LanguageMeta -Tag $TargetTag
+    $normTag = $meta.Tag
+    if ($null -eq $State) { $State = Get-SystemLanguageState -Fast }
+
+    $expectedInstallHex = if ($meta.IsLip -and (Test-FullMuiInstalled -Tag 'en-US')) { '0409' } else { $meta.HexId }
+    $firstTag = if ($State.UserLanguageList -and $State.UserLanguageList.Count -gt 0) { $State.UserLanguageList[0] } else { '' }
+
+    $hkcuPending = ''
+    try {
+        $dp = (Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -Name 'PreferredUILanguagesPending' -ErrorAction SilentlyContinue).PreferredUILanguagesPending
+        if ($dp) { $hkcuPending = [string]@($dp)[0] }
+    } catch { }
+    $hklmMui = ''
+    try {
+        $mp = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\MUI\Settings' -Name 'PreferredUILanguages' -ErrorAction SilentlyContinue).PreferredUILanguages
+        if ($mp) { $hklmMui = [string]@($mp)[0] }
+    } catch { }
+    $defDesk = ''
+    try {
+        $dd = (Get-ItemProperty -Path 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Desktop' -Name 'PreferredUILanguages' -ErrorAction SilentlyContinue).PreferredUILanguages
+        if ($dd) { $defDesk = [string]@($dd)[0] }
+    } catch { }
+
+    $checks = @(
+        @{ Name = 'DisplayPack'; Ok = (Test-DisplayPackInstalled -Tag $normTag) }
+        @{ Name = 'BaseMUI';     Ok = $(if ($meta.IsLip) { (Test-FullMuiInstalled -Tag 'en-US') -or ($State.InstalledMuiPacks.Count -gt 0) } else { Test-FullMuiInstalled -Tag $normTag }) }
+        @{ Name = 'UserList[0]'; Ok = (Test-LanguageTagMatch -Actual $firstTag -Target $normTag) }
+        @{ Name = 'Override';    Ok = (Test-LanguageTagMatch -Actual $State.WinUIOverride -Target $normTag) }
+        @{ Name = 'SysPref';     Ok = ((-not $State.SystemPreferredUI) -or (Test-LanguageTagMatch -Actual $State.SystemPreferredUI -Target $normTag)) }
+        @{ Name = 'NlsInstall';  Ok = ($State.NlsInstallLangHex -ieq $expectedInstallHex) }
+        @{ Name = 'NlsDefault';  Ok = ($State.NlsDefaultHex -ieq $meta.HexId) }
+        @{ Name = 'HkcuPending'; Ok = (Test-LanguageTagMatch -Actual $hkcuPending -Target $normTag) }
+        @{ Name = 'HklmMui';     Ok = (Test-LanguageTagMatch -Actual $hklmMui -Target $normTag) }
+        @{ Name = 'WelcomeHive'; Ok = (Test-LanguageTagMatch -Actual $defDesk -Target $normTag) }
+    )
+
+    $passed = @($checks | Where-Object { $_.Ok }).Count
+    $total = $checks.Count
+    $pct = [int][Math]::Round(($passed * 100.0) / $total)
+    $failedNames = @($checks | Where-Object { -not $_.Ok } | ForEach-Object { $_.Name })
+
+    return [PSCustomObject]@{
+        Passed      = $passed
+        Total       = $total
+        Percent     = $pct
+        FailedItems = $failedNames
+        Summary     = "$passed/$total ($pct%)"
+        Checks      = $checks
+    }
+}
+
 function Apply-DisplayLanguageSettings {
     param(
         [string]$Tag,
         [bool]$RemoveOemConflicts,
         [bool]$EnableLangLock,
+        [bool]$KeepEnUsQwertyForVi = $false,
         [hashtable]$Sync = $null
     )
     $meta = Resolve-LanguageMeta -Tag $Tag
@@ -1852,16 +2274,22 @@ function Apply-DisplayLanguageSettings {
         Remove-ConflictingOemPackages -TargetTag $normTag -Sync $Sync
     }
 
-    Write-AppLog "Dang ap dung ngon ngu hien thi he thong ($normTag / HEX=$hexId)..." 'INFO' $Sync
-    Set-UiProgress -Sync $Sync -Status "Dang cau hinh cac lop hien thi Windows cho $normTag..." -Style 'Marquee'
+    Write-AppLog "Dang ap dung dong bo sau da lop cho ngon ngu hien thi ($normTag / HEX=$hexId)..." 'INFO' $Sync
+    Set-UiProgress -Sync $Sync -Status "Dang dong bo sau cac lop ngon ngu cho $normTag..." -Style 'Marquee'
 
     $prefArr = if ($meta.IsLip -and ($normTag -ine 'en-US')) { @($normTag, 'en-US') } else { @($normTag) }
 
-    # 1) User Preferred Language List FIRST (so Modern Settings & Store Apps use target language, and Copy-UserInternationalSettingsToSystem copies the new list!)
-    $keepEnSecond = ($meta.IsLip -and ($normTag -ine 'en-US') -and (Test-FullMuiInstalled -Tag 'en-US'))
-    $userListOk = Set-UserPreferredLanguageFirst -TargetTag $normTag -KeepEnUsSecond $keepEnSecond -Sync $Sync
+    # 1) Disable Windows Cloud Language Sync (prevents Microsoft Account roaming from reverting Preferred Languages after reboot!)
+    try {
+        Set-SafeRegistryValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\SettingSync\Groups\Language' 'Enabled' 'DWord' 0
+        Write-AppLog '[Sync] Da tat Cloud Language Sync (tranh tai khoan MS tu dong bo nguoc ngon ngu cu).' 'INFO' $Sync
+    } catch { }
 
-    # 2) User UI Override & Desktop/MUI Pending Registry keys
+    # 2) User Preferred Language List FIRST (so Modern Settings & Store Apps use target language, and Copy-UserInternationalSettingsToSystem copies the new list!)
+    $keepEnSecond = ($meta.IsLip -and ($normTag -ine 'en-US') -and (Test-FullMuiInstalled -Tag 'en-US'))
+    $userListOk = Set-UserPreferredLanguageFirst -TargetTag $normTag -KeepEnUsSecond $keepEnSecond -KeepEnUsQwertyForVi $KeepEnUsQwertyForVi -Sync $Sync
+
+    # 3) User UI Override & Desktop/MUI Pending Registry keys
     try {
         Set-WinUILanguageOverride -Language $normTag -ErrorAction Stop | Out-Null
     } catch {
@@ -1874,9 +2302,7 @@ function Apply-DisplayLanguageSettings {
         Set-SafeRegistryValue 'HKCU:\Control Panel\Desktop\MuiCached' 'MachinePreferredUILanguages' 'MultiString' ([string[]]$prefArr)
     } catch { }
 
-    # 3) System Preferred UI & HKLM MUI\Settings + Nls\Language
-    # Note: When a CAB was just added via Add-WindowsPackage -NoRestart, CBS marks it InstallPending until reboot,
-    # so Set-SystemPreferredUILanguage may reject it pre-reboot; we also write MUI\Settings + schedule post-reboot finalize.
+    # 4) System Preferred UI & HKLM MUI\Settings + Nls\Language
     $sysPrefOk = $false
     try {
         if (Get-Command Set-SystemPreferredUILanguage -ErrorAction SilentlyContinue) {
@@ -1905,19 +2331,27 @@ function Apply-DisplayLanguageSettings {
     Set-SafeRegistryValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\Language' 'InstallLanguage' 'String' $installHex
     Set-SafeRegistryValue 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\Language' 'Default' 'String' $hexId
 
-    # 4) Sync Welcome Screen & System Accounts (runs AFTER UserList & Override are updated!)
+    # 5) Sync Welcome Screen & System Service Hives (.DEFAULT, LocalService S-1-5-19, NetworkService S-1-5-20)
     try {
         if (Get-Command Copy-UserInternationalSettingsToSystem -ErrorAction SilentlyContinue) {
             Copy-UserInternationalSettingsToSystem -WelcomeScreen $true -NewUser $true -ErrorAction SilentlyContinue | Out-Null
             Write-AppLog 'Da dong bo ngon ngu ra Welcome Screen va New User Accounts.' 'OK' $Sync
         }
-        if (Test-Path 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Desktop') {
-            Set-SafeRegistryValue 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Desktop' 'PreferredUILanguages' 'MultiString' ([string[]]$prefArr)
-            Set-SafeRegistryValue 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Desktop' 'PreferredUILanguagesPending' 'MultiString' ([string[]]$prefArr)
+        $syncedHives = New-Object System.Collections.Generic.List[string]
+        foreach ($sid in @('.DEFAULT', 'S-1-5-19', 'S-1-5-20')) {
+            $hiveDesk = "Registry::HKEY_USERS\$sid\Control Panel\Desktop"
+            if (Test-Path -LiteralPath $hiveDesk) {
+                Set-SafeRegistryValue $hiveDesk 'PreferredUILanguages' 'MultiString' ([string[]]$prefArr)
+                Set-SafeRegistryValue $hiveDesk 'PreferredUILanguagesPending' 'MultiString' ([string[]]$prefArr)
+                $syncedHives.Add($sid)
+            }
+        }
+        if ($syncedHives.Count -gt 0) {
+            Write-AppLog "[Sync] Da dong bo PreferredUILanguages cho cac system hive: $($syncedHives -join ', ')." 'INFO' $Sync
         }
     } catch { }
 
-    # 5) Re-register target LXP Appx manifest (fixes half-English Settings)
+    # 6) Re-register target LXP Appx manifest (fixes half-English Settings)
     try {
         $key = $normTag.Replace('-', '').ToLowerInvariant()
         $lxpPkg = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue | Where-Object {
@@ -1934,12 +2368,12 @@ function Apply-DisplayLanguageSettings {
             $man = Join-Path $lxpPkg.InstallLocation 'AppxManifest.xml'
             if (Test-Path -LiteralPath $man) {
                 Add-AppxPackage -Register -Path $man -DisableDevelopmentMode -ErrorAction SilentlyContinue
-                Write-AppLog "Da dang ky lai goi LXP ($($lxpPkg.Name))." 'INFO' $Sync
+                Write-AppLog "[LXP] Da dang ky lai goi LXP ($($lxpPkg.Name))." 'INFO' $Sync
             }
         }
     } catch { }
 
-    # 6) Clear SystemSettings cache across ALL user profiles (not only elevated account)
+    # 7) Clear Win32 MuiCache, Start Menu/MSIX MrtCache, SystemSettings cache across profiles, then rebuild MUI cache via mcbuilder.exe!
     try {
         Get-Process -Name 'SystemSettings' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         $userDirs = Get-ChildItem -Path (Join-Path $env:SystemDrive 'Users') -Directory -ErrorAction SilentlyContinue
@@ -1950,29 +2384,87 @@ function Apply-DisplayLanguageSettings {
                 Remove-Item -LiteralPath (Join-Path $cpBase 'TempState') -Recurse -Force -ErrorAction SilentlyContinue
             }
         }
+        Remove-Item -Path 'HKCU:\Software\Classes\Local Settings\MuiCache' -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path 'HKCU:\Software\Classes\Local Settings\MrtCache' -Recurse -Force -ErrorAction SilentlyContinue
+        Write-AppLog '[Cache] Da xoa cache SystemSettings, Win32 (MuiCache) va Start Menu / MSIX (MrtCache).' 'INFO' $Sync
     } catch { }
 
-    # 7) Trigger Windows ReconcileLanguageResources task
     try {
-        $null = Invoke-CapturedProcess -FilePath 'schtasks.exe' -Arguments '/Run /TN "\Microsoft\Windows\LanguageComponentsInstaller\ReconcileLanguageResources"' -TimeoutMs 15000
+        $mcb = Join-Path $env:SystemRoot 'System32\mcbuilder.exe'
+        if (Test-Path -LiteralPath $mcb) {
+            Write-AppLog '[Cache] Dang chay mcbuilder.exe dung lai cache tai nguyen MUI...' 'INFO' $Sync
+            $mr = Invoke-CapturedProcess -FilePath $mcb -Arguments '' -TimeoutMs 45000
+            Write-AppLog "[Cache] mcbuilder.exe ket thuc (exit $($mr.ExitCode))." 'INFO' $Sync
+        }
+    } catch {
+        Write-AppLog "[Cache] mcbuilder.exe bo qua: $($_.Exception.Message)" 'WARN' $Sync
+    }
+
+    # 8) Trigger Windows LanguageComponentsInstaller tasks, prevent silent auto-uninstall, prompt Store UWP & WU satellite packs
+    try {
+        $uninstTask = Get-ScheduledTask -TaskPath '\Microsoft\Windows\LanguageComponentsInstaller\' -TaskName 'Uninstallation' -ErrorAction SilentlyContinue
+        if ($uninstTask -and $uninstTask.State -ne 'Disabled') {
+            Disable-ScheduledTask -TaskPath '\Microsoft\Windows\LanguageComponentsInstaller\' -TaskName 'Uninstallation' -ErrorAction SilentlyContinue | Out-Null
+            Write-AppLog '[Sync] Da tam tat tac vu LanguageComponentsInstaller\Uninstallation (tranh Windows tu go goi ngon ngu).' 'INFO' $Sync
+        }
     } catch { }
 
-    # 8) Manage Savio-LangLock Task
-    Set-LangLockTask -TargetTag $normTag -HexId $hexId -IsLip $meta.IsLip -Enable $EnableLangLock -Sync $Sync
+    foreach ($lciTask in @('Installation', 'ReconcileLanguageResources')) {
+        try {
+            $trLci = Invoke-CapturedProcess -FilePath 'schtasks.exe' -Arguments "/Run /TN `"\Microsoft\Windows\LanguageComponentsInstaller\$lciTask`"" -TimeoutMs 15000
+            if ($trLci.ExitCode -eq 0) {
+                Write-AppLog "[UWP] Da kich hoat tac vu: \Microsoft\Windows\LanguageComponentsInstaller\$lciTask" 'INFO' $Sync
+            }
+        } catch { }
+    }
 
-    # 9) Final Layer Verification + Auto One-Shot Post-Reboot Finalizer if CBS is InstallPending
+    # Trigger Microsoft Store UWP app language resource sync via MDM WMI Bridge (best-effort)
+    try {
+        $dmmap = Get-CimInstance -Namespace 'root\cimv2\mdm\dmmap' -ClassName 'MDM_EnterpriseModernAppManagement_AppManagement01' -OperationTimeoutSec 15 -ErrorAction SilentlyContinue
+        if ($dmmap) {
+            $scanRes = Invoke-CimMethod -InputObject $dmmap -MethodName 'UpdateScanMethod' -OperationTimeoutSec 15 -ErrorAction SilentlyContinue
+            if ($null -ne $scanRes) {
+                Write-AppLog "[Store] Da kich hoat quet goi ngon ngu ung dung UWP (UpdateScanMethod ReturnValue=$($scanRes.ReturnValue))." 'INFO' $Sync
+            }
+        }
+    } catch { }
+
+    # Non-blocking WU scan to pull LCU satellite resources if online
+    try {
+        $uso = Join-Path $env:SystemRoot 'System32\UsoClient.exe'
+        if (Test-Path -LiteralPath $uso) {
+            Start-Process -FilePath $uso -ArgumentList 'StartScan' -WindowStyle Hidden -ErrorAction SilentlyContinue
+            Write-AppLog '[WU] Da gui UsoClient StartScan de Windows Update bo sung goi ve tinh LCU (neu co mang).' 'INFO' $Sync
+        }
+    } catch { }
+
+    # 9) Safe BCD Boot Locale Sync (uses Base MUI for LIP so bootmgr never lacks .mui files; /d keeps UEFI boot order!)
+    Sync-BootLocale -TargetTag $normTag -Sync $Sync
+
+    # 10) Manage Savio-LangLock Task
+    Set-LangLockTask -TargetTag $normTag -HexId $hexId -IsLip $meta.IsLip -Enable $EnableLangLock -KeepEnUsQwertyForVi $KeepEnUsQwertyForVi -Sync $Sync
+
+    # 11) Final 10-Point Verification Audit + Auto One-Shot Post-Reboot Finalizer if CBS is InstallPending
     $state = Get-SystemLanguageState -Fast
+    $audit = Get-LanguageSyncAudit -TargetTag $normTag -State $state
+    if ($null -ne $Sync) { $Sync.AuditSummary = $audit.Summary }
     $firstTag = if ($state.UserLanguageList.Count -gt 0) { $state.UserLanguageList[0] } else { '' }
     $okUser = Test-LanguageTagMatch -Actual $firstTag -Target $normTag
     $okOvr  = Test-LanguageTagMatch -Actual $state.WinUIOverride -Target $normTag
     $okSys  = (-not $state.SystemPreferredUI) -or (Test-LanguageTagMatch -Actual $state.SystemPreferredUI -Target $normTag)
 
     Write-AppLog "Xac nhan lop hien thi -> UserList[0]=$firstTag | Override=$($state.WinUIOverride) | SysPref=$($state.SystemPreferredUI) | InstallHex=$($state.NlsInstallLangHex) | DefaultHex=$($state.NlsDefaultHex)" 'INFO' $Sync
+    if ($audit.FailedItems.Count -eq 0) {
+        Write-AppLog "[Audit] Diem dong bo he thong: $($audit.Summary) - Tat ca 10/10 lop da khop hoan toan!" 'OK' $Sync
+    } else {
+        Write-AppLog "[Audit] Diem dong bo he thong: $($audit.Summary) (cho hoan tat sau khoi dong lai: $($audit.FailedItems -join ', '))." 'INFO' $Sync
+    }
+
     if ($okUser -and $okOvr -and $okSys) {
-        Write-AppLog "HOAN TAT: Tat ca lop hien thi da khop. Sau khi khoi dong lai may, Windows se hien thi day du bang $normTag." 'OK' $Sync
+        Write-AppLog "HOAN TAT: Tat ca lop hien thi da khop. Ban co the dang xuat hoac khoi dong lai may de giao dien $normTag ap dung 100%." 'OK' $Sync
     } else {
         Write-AppLog 'Mot so lop hien thi dang cho CBS hoan tat khi khoi dong lai -> dang tao tac vu tu dong hoan tat 1 lan sau reboot...' 'INFO' $Sync
-        Register-PostRebootFinalizeTask -TargetTag $normTag -HexId $hexId -IsLip $meta.IsLip -Sync $Sync
+        Register-PostRebootFinalizeTask -TargetTag $normTag -HexId $hexId -IsLip $meta.IsLip -KeepEnUsQwertyForVi $KeepEnUsQwertyForVi -Sync $Sync
     }
 }
 
@@ -2016,6 +2508,8 @@ function Invoke-LanguageChangeJob {
         [bool]$EnableLangLock,
         [bool]$ManageWuPause,
         [bool]$KeepCab,
+        [bool]$KeepEnUsQwertyForVi = $false,
+        [bool]$PreferUupFast = $false,
         [hashtable]$Sync = $null
     )
     $meta = Resolve-LanguageMeta -Tag $Tag
@@ -2024,12 +2518,13 @@ function Invoke-LanguageChangeJob {
     try {
         Initialize-SavioFolders
         Write-AppLog "=== BAT DAU TIEN TRINH: $normTag | Che do: $Mode ===" 'INFO' $Sync
+        $null = Save-LanguageSnapshot -TargetTag $normTag -Sync $Sync
 
         if ($ManageWuPause) {
             $wuBackup = Enter-WuUnpause -Sync $Sync
         }
 
-        $pkgOk = Ensure-TargetLanguageInstalled -Tag $normTag -Mode $Mode -KeepCab:$KeepCab -Sync $Sync
+        $pkgOk = Ensure-TargetLanguageInstalled -Tag $normTag -Mode $Mode -KeepCab:$KeepCab -PreferUupFast:$PreferUupFast -Sync $Sync
         if (-not $pkgOk) {
             Write-AppLog "THAT BAI: Khong tai hoac xac nhan duoc goi ngon ngu $normTag. Tool DUNG lai va KHONG thay doi Registry de tranh loi giao dien." 'ERROR' $Sync
             if ($null -ne $Sync) { $Sync.Succeeded = $false; $Sync.NeedsReboot = $false }
@@ -2039,7 +2534,7 @@ function Invoke-LanguageChangeJob {
         if ($Mode -eq 'Keyboard') {
             Enable-KeyboardAndLangBar -Tag $normTag -AddToList $true -Sync $Sync
         } else {
-            Apply-DisplayLanguageSettings -Tag $normTag -RemoveOemConflicts $RemoveOem -EnableLangLock $EnableLangLock -Sync $Sync
+            Apply-DisplayLanguageSettings -Tag $normTag -RemoveOemConflicts $RemoveOem -EnableLangLock $EnableLangLock -KeepEnUsQwertyForVi $KeepEnUsQwertyForVi -Sync $Sync
             if ($Mode -eq 'Full') {
                 Enable-KeyboardAndLangBar -Tag $normTag -AddToList $false -Sync $Sync
             }
@@ -2071,12 +2566,14 @@ function Invoke-LocalPackageJob {
         [bool]$RemoveOem,
         [bool]$EnableLangLock,
         [bool]$KeepCab,
+        [bool]$KeepEnUsQwertyForVi = $false,
         [hashtable]$Sync = $null
     )
     try {
         Initialize-SavioFolders
         $ext = [System.IO.Path]::GetExtension($PackageFilePath).ToLowerInvariant()
         Write-AppLog "=== XU LY FILE CUC BO: $PackageFilePath ===" 'INFO' $Sync
+        $null = Save-LanguageSnapshot -TargetTag $ApplyTag -Sync $Sync
 
         $installed = $false
         if ($ext -eq '.esd') {
@@ -2091,16 +2588,14 @@ function Invoke-LocalPackageJob {
         } elseif ($ext -eq '.cab') {
             $installed = Install-CabPackage -CabPath $PackageFilePath -Sync $Sync
         } elseif ($ext -eq '.appx' -or $ext -eq '.msix') {
-            Add-AppxPackage -Path $PackageFilePath -ErrorAction Stop
-            try { Add-AppxProvisionedPackage -Online -PackagePath $PackageFilePath -SkipLicense -ErrorAction SilentlyContinue | Out-Null } catch { }
-            $installed = $true
+            $installed = Install-AppxLxpPackage -PackagePath $PackageFilePath -Sync $Sync
             Write-AppLog "Da cai dat LXP cuc bo: $PackageFilePath" 'OK' $Sync
         } else {
             throw "Dinh dang file khong ho tro: $ext (chi ho tro .esd, .cab, .appx, .msix)"
         }
 
         if ($installed -and $ApplyTag) {
-            Apply-DisplayLanguageSettings -Tag $ApplyTag -RemoveOemConflicts $RemoveOem -EnableLangLock $EnableLangLock -Sync $Sync
+            Apply-DisplayLanguageSettings -Tag $ApplyTag -RemoveOemConflicts $RemoveOem -EnableLangLock $EnableLangLock -KeepEnUsQwertyForVi $KeepEnUsQwertyForVi -Sync $Sync
             Enable-KeyboardAndLangBar -Tag $ApplyTag -AddToList $false -Sync $Sync
             if ($null -ne $Sync) { $Sync.NeedsReboot = $true }
         }
@@ -2133,8 +2628,8 @@ function Start-GuiApp {
     $form = New-Object System.Windows.Forms.Form
     $form.SuspendLayout()
     $form.Text = T 'Savio Language Changer - Windows 10/11 (Home Single Language Ready)'
-    $form.ClientSize = New-Object System.Drawing.Size(880, 700)
-    $form.MinimumSize = New-Object System.Drawing.Size(800, 640)
+    $form.ClientSize = New-Object System.Drawing.Size(900, 740)
+    $form.MinimumSize = New-Object System.Drawing.Size(820, 680)
     $form.StartPosition = 'CenterScreen'
     $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
     $form.BackColor = [System.Drawing.Color]::FromArgb(245, 247, 250)
@@ -2178,7 +2673,7 @@ function Start-GuiApp {
     $btnStart = New-Object System.Windows.Forms.Button
     $btnStart.Text = T 'B\u1eaft \u0111\u1ea7u c\u00e0i \u0111\u1eb7t'
     $btnStart.Font = $fontBold
-    $btnStart.Size = New-Object System.Drawing.Size(156, 36)
+    $btnStart.Size = New-Object System.Drawing.Size(146, 36)
     $btnStart.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
     $btnStart.FlatStyle = 'Flat'
     $btnStart.BackColor = [System.Drawing.Color]::FromArgb(0, 103, 192)
@@ -2187,7 +2682,7 @@ function Start-GuiApp {
     $btnLocal = New-Object System.Windows.Forms.Button
     $btnLocal.Text = T 'C\u00e0i t\u1eeb file ESD/CAB...'
     $btnLocal.Font = $fontMain
-    $btnLocal.Size = New-Object System.Drawing.Size(165, 36)
+    $btnLocal.Size = New-Object System.Drawing.Size(158, 36)
     $btnLocal.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
     $btnLocal.FlatStyle = 'Flat'
     $btnLocal.BackColor = [System.Drawing.Color]::White
@@ -2195,7 +2690,7 @@ function Start-GuiApp {
     $btnSaveLog = New-Object System.Windows.Forms.Button
     $btnSaveLog.Text = T 'M\u1edf file Log'
     $btnSaveLog.Font = $fontMain
-    $btnSaveLog.Size = New-Object System.Drawing.Size(108, 36)
+    $btnSaveLog.Size = New-Object System.Drawing.Size(98, 36)
     $btnSaveLog.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
     $btnSaveLog.FlatStyle = 'Flat'
     $btnSaveLog.BackColor = [System.Drawing.Color]::White
@@ -2203,7 +2698,7 @@ function Start-GuiApp {
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = T 'H\u1ee7y'
     $btnCancel.Font = $fontMain
-    $btnCancel.Size = New-Object System.Drawing.Size(80, 36)
+    $btnCancel.Size = New-Object System.Drawing.Size(70, 36)
     $btnCancel.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 0)
     $btnCancel.FlatStyle = 'Flat'
     $btnCancel.BackColor = [System.Drawing.Color]::White
@@ -2217,16 +2712,24 @@ function Start-GuiApp {
     $flowBottomRight.WrapContents = $false
     $flowBottomRight.Padding = New-Object System.Windows.Forms.Padding(0, 10, 14, 8)
 
+    $btnSignOut = New-Object System.Windows.Forms.Button
+    $btnSignOut.Text = T '\u0110\u0103ng xu\u1ea5t'
+    $btnSignOut.Font = $fontMain
+    $btnSignOut.Size = New-Object System.Drawing.Size(102, 36)
+    $btnSignOut.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
+    $btnSignOut.FlatStyle = 'Flat'
+    $btnSignOut.BackColor = [System.Drawing.Color]::White
+
     $btnReboot = New-Object System.Windows.Forms.Button
     $btnReboot.Text = T 'Kh\u1edfi \u0111\u1ed9ng l\u1ea1i'
     $btnReboot.Font = $fontBold
-    $btnReboot.Size = New-Object System.Drawing.Size(136, 36)
+    $btnReboot.Size = New-Object System.Drawing.Size(126, 36)
     $btnReboot.Margin = New-Object System.Windows.Forms.Padding(0)
     $btnReboot.FlatStyle = 'Flat'
     $btnReboot.BackColor = [System.Drawing.Color]::FromArgb(22, 163, 74)
     $btnReboot.ForeColor = [System.Drawing.Color]::White
 
-    $flowBottomRight.Controls.Add($btnReboot)
+    $flowBottomRight.Controls.AddRange(@($btnSignOut, $btnReboot))
     $pnlBottom.Controls.AddRange(@($flowBottomLeft, $flowBottomRight))
 
     # --- Main Content TableLayoutPanel (Auto-adjusting rows, zero clipping!) ---
@@ -2246,13 +2749,15 @@ function Start-GuiApp {
     $grpInfo.Font = $fontBold
     $grpInfo.Dock = 'Fill'
     $grpInfo.AutoSize = $true
-    $grpInfo.Padding = New-Object System.Windows.Forms.Padding(12, 8, 12, 10)
+    $grpInfo.AutoSizeMode = 'GrowAndShrink'
+    $grpInfo.Padding = New-Object System.Windows.Forms.Padding(12, 6, 12, 8)
     $grpInfo.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
     $grpInfo.BackColor = [System.Drawing.Color]::White
 
     $tblInfo = New-Object System.Windows.Forms.TableLayoutPanel
     $tblInfo.Dock = 'Fill'
     $tblInfo.AutoSize = $true
+    $tblInfo.AutoSizeMode = 'GrowAndShrink'
     $tblInfo.ColumnCount = 2
     $tblInfo.RowCount = 1
     [void]$tblInfo.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
@@ -2261,6 +2766,7 @@ function Start-GuiApp {
     $pnlInfoLeft = New-Object System.Windows.Forms.Panel
     $pnlInfoLeft.Dock = 'Fill'
     $pnlInfoLeft.AutoSize = $true
+    $pnlInfoLeft.AutoSizeMode = 'GrowAndShrink'
 
     $lblSysInfo = New-Object System.Windows.Forms.Label
     $lblSysInfo.Font = $fontMain
@@ -2312,17 +2818,19 @@ function Start-GuiApp {
     $grpConfig.Font = $fontBold
     $grpConfig.Dock = 'Fill'
     $grpConfig.AutoSize = $true
-    $grpConfig.Padding = New-Object System.Windows.Forms.Padding(12, 8, 12, 10)
+    $grpConfig.AutoSizeMode = 'GrowAndShrink'
+    $grpConfig.Padding = New-Object System.Windows.Forms.Padding(12, 6, 12, 8)
     $grpConfig.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
     $grpConfig.BackColor = [System.Drawing.Color]::White
 
     $tblCfg = New-Object System.Windows.Forms.TableLayoutPanel
     $tblCfg.Dock = 'Fill'
     $tblCfg.AutoSize = $true
+    $tblCfg.AutoSizeMode = 'GrowAndShrink'
     $tblCfg.ColumnCount = 1
-    $tblCfg.RowCount = 5
+    $tblCfg.RowCount = 6
     [void]$tblCfg.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
-    for ($r = 0; $r -lt 5; $r++) {
+    for ($r = 0; $r -lt 6; $r++) {
         [void]$tblCfg.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize)))
     }
 
@@ -2330,6 +2838,7 @@ function Start-GuiApp {
     $tblLangRow = New-Object System.Windows.Forms.TableLayoutPanel
     $tblLangRow.Dock = 'Top'
     $tblLangRow.AutoSize = $true
+    $tblLangRow.AutoSizeMode = 'GrowAndShrink'
     $tblLangRow.ColumnCount = 4
     $tblLangRow.RowCount = 1
     $tblLangRow.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 6)
@@ -2377,8 +2886,9 @@ function Start-GuiApp {
     $flowMode = New-Object System.Windows.Forms.FlowLayoutPanel
     $flowMode.Dock = 'Top'
     $flowMode.AutoSize = $true
-    $flowMode.WrapContents = $true
-    $flowMode.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 6)
+    $flowMode.AutoSizeMode = 'GrowAndShrink'
+    $flowMode.WrapContents = $false
+    $flowMode.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 4)
 
     $lblMode = New-Object System.Windows.Forms.Label
     $lblMode.Text = T 'Ph\u01b0\u01a1ng th\u1ee9c c\u00e0i:'
@@ -2421,11 +2931,34 @@ function Start-GuiApp {
     $chkLangLock.Margin = New-Object System.Windows.Forms.Padding(2, 2, 0, 3)
     $chkLangLock.Checked = $true
 
+    $flowChkMid = New-Object System.Windows.Forms.FlowLayoutPanel
+    $flowChkMid.Dock = 'Top'
+    $flowChkMid.AutoSize = $true
+    $flowChkMid.AutoSizeMode = 'GrowAndShrink'
+    $flowChkMid.WrapContents = $false
+    $flowChkMid.Margin = New-Object System.Windows.Forms.Padding(0, 1, 0, 2)
+
+    $chkViQwerty = New-Object System.Windows.Forms.CheckBox
+    $chkViQwerty.Text = T 'Gi\u1eef b\u00e0n ph\u00edm EN-US QWERTY cho Ti\u1ebfng Vi\u1ec7t (d\u00f9ng UniKey)'
+    $chkViQwerty.Font = $fontMain
+    $chkViQwerty.AutoSize = $true
+    $chkViQwerty.Margin = New-Object System.Windows.Forms.Padding(2, 0, 22, 0)
+    $chkViQwerty.Checked = $true
+
+    $chkPreferUup = New-Object System.Windows.Forms.CheckBox
+    $chkPreferUup.Text = T '\u01afu ti\u00ean t\u1ea3i nhanh UUPDump tr\u00ean Home SL'
+    $chkPreferUup.Font = $fontMain
+    $chkPreferUup.AutoSize = $true
+    $chkPreferUup.Checked = $false
+
+    $flowChkMid.Controls.AddRange(@($chkViQwerty, $chkPreferUup))
+
     $flowChkBottom = New-Object System.Windows.Forms.FlowLayoutPanel
     $flowChkBottom.Dock = 'Top'
     $flowChkBottom.AutoSize = $true
-    $flowChkBottom.WrapContents = $true
-    $flowChkBottom.Margin = New-Object System.Windows.Forms.Padding(0, 2, 0, 0)
+    $flowChkBottom.AutoSizeMode = 'GrowAndShrink'
+    $flowChkBottom.WrapContents = $false
+    $flowChkBottom.Margin = New-Object System.Windows.Forms.Padding(0, 1, 0, 0)
 
     $chkWuPause = New-Object System.Windows.Forms.CheckBox
     $chkWuPause.Text = T 'T\u1ea1m m\u1edf Windows Update n\u1ebfu \u0111ang Pause'
@@ -2446,7 +2979,8 @@ function Start-GuiApp {
     $tblCfg.Controls.Add($flowMode, 0, 1)
     $tblCfg.Controls.Add($chkRemoveOem, 0, 2)
     $tblCfg.Controls.Add($chkLangLock, 0, 3)
-    $tblCfg.Controls.Add($flowChkBottom, 0, 4)
+    $tblCfg.Controls.Add($flowChkMid, 0, 4)
+    $tblCfg.Controls.Add($flowChkBottom, 0, 5)
     $grpConfig.Controls.Add($tblCfg)
 
     # Group 3: Progress & Log (use && so WinForms displays literal '&')
@@ -2521,6 +3055,7 @@ function Start-GuiApp {
         IsRunning       = $false
         Succeeded       = $false
         NeedsReboot     = $false
+        AuditSummary    = ''
         CancelRequested = $false
         ActivePs        = $null
         AsyncHandle     = $null
@@ -2604,6 +3139,10 @@ function Start-GuiApp {
             $meta = Resolve-LanguageMeta -Tag $tag
             $chkLangLock.Checked = $meta.IsLip
             $chkRemoveOem.Checked = ($meta.IsLip -or $script:CachedIsSingleLang)
+            $isVi = ($meta.Tag -ieq 'vi-VN')
+            $chkViQwerty.Enabled = $isVi -and (-not $sync.IsRunning)
+            $chkViQwerty.Checked = $isVi
+            $chkPreferUup.Checked = ($script:CachedIsSingleLang -and (-not $meta.IsLip))
         } catch { }
     }
 
@@ -2623,6 +3162,19 @@ function Start-GuiApp {
             [System.IO.File]::WriteAllText($script:LogFile, "Log khoi tao luc $(Get-Date)`r`n")
         }
         Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $script:LogFile + '"')
+    })
+
+    $btnSignOut.Add_Click({
+        $ans = [System.Windows.Forms.MessageBox]::Show(
+            (T 'B\u1ea1n c\u00f3 mu\u1ed1n \u0110\u0102NG XU\u1ea4T t\u00e0i kho\u1ea3n Windows ngay b\u00e2y gi\u1edd \u0111\u1ec3 \u00e1p d\u1ee5ng ng\u00f4n ng\u1eef m\u1edbi kh\u00f4ng?\r\n(N\u00ean l\u01b0u c\u00f4ng vi\u1ec7c tr\u01b0\u1edbc khi \u0111\u0103ng xu\u1ea5t)'),
+            (T 'X\u00e1c nh\u1eadn \u0111\u0103ng xu\u1ea5t'),
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Question
+        )
+        if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+            Start-Process -FilePath 'shutdown.exe' -ArgumentList @('/l') -NoNewWindow
+            $form.Close()
+        }
     })
 
     $btnReboot.Add_Click({
@@ -2650,6 +3202,8 @@ function Start-GuiApp {
         $rbKey.Enabled = -not $Busy
         $chkRemoveOem.Enabled = -not $Busy
         $chkLangLock.Enabled = -not $Busy
+        $chkViQwerty.Enabled = (-not $Busy) -and ((& $getSelectedTag) -ieq 'vi-VN')
+        $chkPreferUup.Enabled = -not $Busy
         $chkWuPause.Enabled = -not $Busy
         $chkKeepCab.Enabled = -not $Busy
         $btnCancel.Enabled = $Busy
@@ -2716,10 +3270,11 @@ function Start-GuiApp {
             & $refreshDiagnosticsAsync
 
             if ($sync.Succeeded) {
-                $lblStatus.Text = T 'Ho\u00e0n t\u1ea5t th\u00e0nh c\u00f4ng!'
+                $auditLine = if ($sync.AuditSummary) { (T " (\u0110i\u1ec3m \u0111\u1ed3ng b\u1ed9: $($sync.AuditSummary))") } else { '' }
+                $lblStatus.Text = (T 'Ho\u00e0n t\u1ea5t th\u00e0nh c\u00f4ng!') + $auditLine
                 if ($sync.NeedsReboot) {
                     $ans = [System.Windows.Forms.MessageBox]::Show(
-                        (T 'C\u00e0i \u0111\u1eb7t v\u00e0 \u00e1p d\u1ee5ng ng\u00f4n ng\u1eef ho\u00e0n t\u1ea5t! B\u1ea1n n\u00ean KH\u1edeI \u0110\u1ed8NG L\u1ea0I m\u00e1y t\u00ednh ngay \u0111\u1ec3 giao di\u1ec7n m\u1edbi c\u00f3 hi\u1ec7u l\u1ef1c.\r\n\r\nKh\u1edfi \u0111\u1ed9ng l\u1ea1i ngay b\u00e2y gi\u1edd?'),
+                        ((T 'C\u00e0i \u0111\u1eb7t v\u00e0 \u00e1p d\u1ee5ng ng\u00f4n ng\u1eef ho\u00e0n t\u1ea5t!') + $auditLine + (T '\r\nB\u1ea1n n\u00ean KH\u1edeI \u0110\u1ed8NG L\u1ea0I m\u00e1y t\u00ednh ngay \u0111\u1ec3 giao di\u1ec7n m\u1edbi c\u00f3 hi\u1ec7u l\u1ef1c 100%.\r\n\r\nKh\u1edfi \u0111\u1ed9ng l\u1ea1i ngay b\u00e2y gi\u1edd?')),
                         (T 'Ho\u00e0n t\u1ea5t'),
                         [System.Windows.Forms.MessageBoxButtons]::YesNo,
                         [System.Windows.Forms.MessageBoxIcon]::Information
@@ -2744,6 +3299,7 @@ function Start-GuiApp {
         $sync.IsRunning = $true
         $sync.Succeeded = $false
         $sync.NeedsReboot = $false
+        $sync.AuditSummary = ''
         $sync.CancelRequested = $false
         $sync.ProgressPercent = 0
         $sync.ProgressStyle = 'Marquee'
@@ -2763,6 +3319,7 @@ function Start-GuiApp {
 `$script:WorkRoot = '$($script:WorkRoot)'
 `$script:StagingRoot = '$($script:StagingRoot)'
 `$script:LogDir = '$($script:LogDir)'
+`$script:BackupDir = '$($script:BackupDir)'
 `$script:LogFile = '$($script:LogFile)'
 `$script:PauseBackupFile = '$($script:PauseBackupFile)'
 `$script:LangLockTaskName = '$($script:LangLockTaskName)'
@@ -2796,14 +3353,17 @@ $($script:NativeCSharpCode)
         $fnNames = @(
             'T', 'Initialize-SavioFolders', 'Write-AppLog', 'Set-UiProgress',
             'Resolve-LanguageMeta', 'Get-SystemArchNormalized', 'Ensure-NativeModuleLoaded',
-            'Get-SystemLanguageState', 'Enter-WuUnpause', 'Exit-WuPauseRestore',
+            'Get-SystemLanguageState', 'Save-LanguageSnapshot', 'Get-WuStorePolicyWarnings',
+            'Enter-WuUnpause', 'Exit-WuPauseRestore',
             'Test-DisplayPackInstalled', 'Test-FullMuiInstalled', 'Test-BasicCapabilityInstalled',
             'Invoke-FastFileDownload', 'Remove-DirectoryForceWithAcl', 'Invoke-CapturedProcess', 'Install-CabPackage',
-            'ConvertFrom-LanguageEsdToCab', 'Find-WingetExe', 'Install-FromWindowsUpdate',
+            'ConvertFrom-LanguageEsdToCab', 'Find-WingetExe', 'Get-WingetOutputSummary', 'Get-WingetBypassPinningState',
+            'Install-AppxLxpPackage', 'Install-FromWindowsUpdate',
             'Install-FromMicrosoftStore', 'Invoke-UupApiJson', 'Get-UupFileMap',
             'Install-FromUupDump', 'Ensure-TargetLanguageInstalled',
             'Set-SafeRegistryValue', 'Remove-ConflictingOemPackages', 'Set-LangLockTask',
             'Test-LanguageTagMatch', 'Set-UserPreferredLanguageFirst', 'Register-PostRebootFinalizeTask',
+            'Sync-BootLocale', 'Get-LanguageSyncAudit',
             'Apply-DisplayLanguageSettings', 'Enable-KeyboardAndLangBar',
             'Invoke-LanguageChangeJob', 'Invoke-LocalPackageJob'
         )
@@ -2842,12 +3402,14 @@ $($script:NativeCSharpCode)
         $useLock = [bool]$chkLangLock.Checked
         $useWu = [bool]$chkWuPause.Checked
         $saveCab = [bool]$chkKeepCab.Checked
+        $viQwerty = [bool]($chkViQwerty.Enabled -and $chkViQwerty.Checked)
+        $uupFast = [bool]$chkPreferUup.Checked
 
         $txtLog.Clear()
         & $launchWorker {
-            param($t, $m, $ro, $ul, $wu, $kc, $s)
-            Invoke-LanguageChangeJob -Tag $t -Mode $m -RemoveOem $ro -EnableLangLock $ul -ManageWuPause $wu -KeepCab $kc -Sync $s
-        } @($tag, $selMode, $remOem, $useLock, $useWu, $saveCab, $sync)
+            param($t, $m, $ro, $ul, $wu, $kc, $vq, $uf, $s)
+            Invoke-LanguageChangeJob -Tag $t -Mode $m -RemoveOem $ro -EnableLangLock $ul -ManageWuPause $wu -KeepCab $kc -KeepEnUsQwertyForVi $vq -PreferUupFast $uf -Sync $s
+        } @($tag, $selMode, $remOem, $useLock, $useWu, $saveCab, $viQwerty, $uupFast, $sync)
     })
 
     $btnLocal.Add_Click({
@@ -2873,12 +3435,13 @@ $($script:NativeCSharpCode)
         $remOem = [bool]$chkRemoveOem.Checked
         $useLock = [bool]$chkLangLock.Checked
         $saveCab = [bool]$chkKeepCab.Checked
+        $viQwerty = [bool]($applyTag -ieq 'vi-VN' -and $chkViQwerty.Checked)
 
         $txtLog.Clear()
         & $launchWorker {
-            param($fp, $at, $ro, $ul, $kc, $s)
-            Invoke-LocalPackageJob -PackageFilePath $fp -ApplyTag $at -RemoveOem $ro -EnableLangLock $ul -KeepCab $kc -Sync $s
-        } @($filePath, $applyTag, $remOem, $useLock, $saveCab, $sync)
+            param($fp, $at, $ro, $ul, $kc, $vq, $s)
+            Invoke-LocalPackageJob -PackageFilePath $fp -ApplyTag $at -RemoveOem $ro -EnableLangLock $ul -KeepCab $kc -KeepEnUsQwertyForVi $vq -Sync $s
+        } @($filePath, $applyTag, $remOem, $useLock, $saveCab, $viQwerty, $sync)
     })
 
     $form.Add_Shown({
@@ -2940,7 +3503,8 @@ function Start-CliMenu {
         if ($choice -match '^[Ll]$') {
             $fp = (Read-Host 'Nhap duong dan file .esd/.cab/.appx').Trim('"')
             $at = (Read-Host 'Nhap ma ngon ngu de ap dung UI (bo trong neu chi cai goi)').Trim()
-            $null = Invoke-LocalPackageJob -PackageFilePath $fp -ApplyTag $at -RemoveOem $true -EnableLangLock $true -KeepCab:$KeepCab
+            $viQ = ($at -ieq 'vi-VN') -and (-not $DisableViQwerty)
+            $null = Invoke-LocalPackageJob -PackageFilePath $fp -ApplyTag $at -RemoveOem $true -EnableLangLock $true -KeepCab:$KeepCab -KeepEnUsQwertyForVi $viQ
             Read-Host 'Nhan Enter de tiep tuc'
             continue
         }
@@ -2953,7 +3517,9 @@ function Start-CliMenu {
             $m = (Read-Host 'Chon phuong thuc (1-3)').Trim()
             if ($m -eq '0') { continue }
             $modeStr = switch ($m) { '2' { 'Display' }; '3' { 'Keyboard' }; default { 'Full' } }
-            $ok = Invoke-LanguageChangeJob -Tag $sel.Tag -Mode $modeStr -RemoveOem:(-not $SkipOemCleanup) -EnableLangLock:($sel.IsLip -and -not $SkipLangLock) -ManageWuPause:(-not $DisableWuUnpause) -KeepCab:$KeepCab
+            $viQ = ($sel.Tag -ieq 'vi-VN') -and (-not $DisableViQwerty)
+            $uupFast = [bool]$PreferUupDump -or ($st.IsSingleLanguage -and (-not $sel.IsLip))
+            $ok = Invoke-LanguageChangeJob -Tag $sel.Tag -Mode $modeStr -RemoveOem:(-not $SkipOemCleanup) -EnableLangLock:($sel.IsLip -and -not $SkipLangLock) -ManageWuPause:(-not $DisableWuUnpause) -KeepCab:$KeepCab -KeepEnUsQwertyForVi $viQ -PreferUupFast $uupFast
             if ($ok -and $modeStr -ne 'Keyboard') {
                 $rb = (Read-Host 'Ban co muon KHOI DONG LAI ngay bay gio? (Y/N)').Trim()
                 if ($rb -match '^(Y|YES)$') {
@@ -2974,7 +3540,8 @@ Initialize-SavioFolders
 if ($Language) {
     $meta = Resolve-LanguageMeta -Tag $Language
     $useLock = ($meta.IsLip -and -not $SkipLangLock)
-    $ok = Invoke-LanguageChangeJob -Tag $meta.Tag -Mode $Mode -RemoveOem:(-not $SkipOemCleanup) -EnableLangLock $useLock -ManageWuPause:(-not $DisableWuUnpause) -KeepCab:$KeepCab
+    $viQ = ($meta.Tag -ieq 'vi-VN') -and (-not $DisableViQwerty)
+    $ok = Invoke-LanguageChangeJob -Tag $meta.Tag -Mode $Mode -RemoveOem:(-not $SkipOemCleanup) -EnableLangLock $useLock -ManageWuPause:(-not $DisableWuUnpause) -KeepCab:$KeepCab -KeepEnUsQwertyForVi $viQ -PreferUupFast:([bool]$PreferUupDump)
     if (-not $ok) { exit 1 }
     exit 0
 }
